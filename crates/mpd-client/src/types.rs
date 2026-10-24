@@ -49,6 +49,16 @@ pub struct Status {
     /// Name of the partition this client is connected to (MPD ≥ 0.21; empty
     /// if the server does not report it).
     pub partition: String,
+    /// Bitrate in kbps. MPD only reports it while audio is playing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u32>,
+    /// Sample rate in Hz. MPD only reports it while audio is playing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samplerate: Option<u32>,
+    /// Number of audio channels (2 = stereo). MPD only reports it while audio
+    /// is playing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>,
 }
 
 /// A song / track, whether from the database, the playlist or `currentsong`.

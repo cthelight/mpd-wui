@@ -75,6 +75,8 @@ async fn status_and_currentsong_roundtrip() {
             ("time", "42:214"),
             ("elapsed", "42.5"),
             ("bitrate", "320"),
+            ("samplerate", "44100"),
+            ("channels", "2"),
         ]),
         currentsong: Some(fields(&[
             ("file", "Album/01 - Song.flac"),
@@ -102,6 +104,9 @@ async fn status_and_currentsong_roundtrip() {
     assert_eq!(st.playlist_version, 7);
     assert_eq!(st.songs, 3, "playlistlength must map to songs");
     assert_eq!(st.crossfade, 3, "xfade must map to crossfade");
+    assert_eq!(st.bitrate, Some(320));
+    assert_eq!(st.samplerate, Some(44100));
+    assert_eq!(st.channels, Some(2));
 
     let song = client.currentsong().await.expect("currentsong");
     let song = song.expect("a current song");

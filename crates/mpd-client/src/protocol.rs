@@ -315,6 +315,11 @@ pub fn parse_status(resp: &Response) -> Status {
         updating,
         // MPD ≥ 0.21 always reports the client's current partition.
         partition: resp.get("partition").unwrap_or("").to_string(),
+        // MPD only reports the audio format while audio is playing; when
+        // stopped the fields are absent entirely.
+        bitrate: resp.get("bitrate").and_then(|v| v.parse().ok()),
+        samplerate: resp.get("samplerate").and_then(|v| v.parse().ok()),
+        channels: resp.get("channels").and_then(|v| v.parse().ok()),
     }
 }
 
@@ -543,6 +548,8 @@ mod tests {
             "time: 42:229\n",
             "elapsed: 42.123\n",
             "bitrate: 320\n",
+            "samplerate: 44100\n",
+            "channels: 2\n",
             "OK\n",
         );
         let r = parse_text(raw);
@@ -559,6 +566,13 @@ mod tests {
             s.partition, "default",
             "status must carry the current partition"
         );
+        assert_eq!(s.bitrate, Some(320), "bitrate must be parsed while playing");
+        assert_eq!(
+            s.samplerate,
+            Some(44100),
+            "samplerate must be parsed while playing"
+        );
+        assert_eq!(s.channels, Some(2), "channels must be parsed while playing");
     }
 
     #[test]
@@ -571,6 +585,9 @@ mod tests {
         assert_eq!(s.elapsed, 0.0);
         assert_eq!(s.songs, 0);
         assert_eq!(s.song, None, "song must be absent when stopped");
+        assert_eq!(s.bitrate, None, "bitrate must be absent when stopped");
+        assert_eq!(s.samplerate, None, "samplerate must be absent when stopped");
+        assert_eq!(s.channels, None, "channels must be absent when stopped");
     }
 
     #[test]

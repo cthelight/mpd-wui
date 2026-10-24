@@ -151,6 +151,8 @@ input[type="range"] {
 .np-title { margin: 0; font-size: 1.35rem; line-height: 1.25; }
 .np-artist,
 .np-album { margin: 4px 0 0; color: var(--fg-dim); }
+.np-format { margin: 4px 0 0; font-size: 0.8rem; color: var(--fg-dim); }
+.np-format:empty { display: none; }
 
 .np-progress,
 .mini-progress {

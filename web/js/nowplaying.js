@@ -25,6 +25,54 @@ function displayAlbum(song) {
   return song.album || song.albumartist || "";
 }
 
+const FORMAT_BY_EXT = {
+  flac: "FLAC",
+  mp3: "MP3",
+  ogg: "OGG",
+  opus: "Opus",
+  m4a: "M4A",
+  aac: "AAC",
+  wav: "WAV",
+  wma: "WMA",
+  aiff: "AIFF",
+  aif: "AIFF",
+  alac: "ALAC",
+  webm: "WebM",
+  dts: "DTS",
+  ape: "APE",
+  wv: "WavPack",
+};
+
+function formatOf(song) {
+  if (!song?.file) return "";
+  const ext = song.file.split(".").pop()?.toLowerCase() ?? "";
+  return FORMAT_BY_EXT[ext] || "";
+}
+
+function formatSampleRate(hz) {
+  const kHz = hz / 1000;
+  return `${Number.isInteger(kHz) ? kHz : kHz.toFixed(1)} kHz`;
+}
+
+function formatChannels(channels) {
+  if (channels === 1) return "mono";
+  if (channels === 2) return "stereo";
+  return `${channels}-ch`;
+}
+
+// MPD never reports the codec or bit depth, so the format label comes from
+// the file extension; the rest comes from `status` (only present while
+// playing).
+function formatMetaLine(status, song) {
+  const parts = [];
+  const format = formatOf(song);
+  if (format) parts.push(format);
+  if (status.samplerate) parts.push(formatSampleRate(status.samplerate));
+  if (status.bitrate) parts.push(`${status.bitrate} kbps`);
+  if (status.channels) parts.push(formatChannels(status.channels));
+  return parts.join(" · ");
+}
+
 function setArt(container, song) {
   const file = song?.file || "";
   // Rebuild only when the track actually changes: every command pushes a
@@ -153,6 +201,8 @@ function makeUpdate(container) {
     if (title) title.textContent = displayTitle(song);
     if (artist) artist.textContent = displayArtist(song);
     if (album) album.textContent = displayAlbum(song);
+    const format = container.querySelector("[data-format]");
+    if (format) format.textContent = formatMetaLine(status, song);
 
     const playButton = container.querySelector("[data-act=playpause]");
     if (playButton) setPlayButton(playButton, status.state);
@@ -188,6 +238,7 @@ export function mountNowPlaying(container, actions) {
         <h1 class="np-title" data-title>Nothing playing</h1>
         <p class="np-artist" data-artist></p>
         <p class="np-album" data-album></p>
+        <p class="np-format" data-format></p>
       </div>
       <div class="np-progress">
         <span class="time" data-cur>0:00</span>
