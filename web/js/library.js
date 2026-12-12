@@ -142,8 +142,12 @@ function appendShowMore(list, store) {
   button.type = "button";
   button.textContent = `Show ${Math.min(PAGE, remaining)} more (${remaining} left)`;
   button.addEventListener("click", () => {
+    // Capture the pre-increment count: the new batch starts exactly where the
+    // rendered rows end. Deriving it as `shown - PAGE` after the clamp would
+    // re-append already-rendered rows whenever the final page is partial (a
+    // 201-row list would append 200 rows, 199 of them duplicates).
+    const start = store.shown;
     store.shown = Math.min(store.rows.length, store.shown + PAGE);
-    const start = store.shown - PAGE;
     const html = store.rows
       .slice(start, store.shown)
       .map((data, i) => rowHtml(data, start + i))
