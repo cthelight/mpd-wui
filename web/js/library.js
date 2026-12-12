@@ -107,6 +107,38 @@ function valueData(targetKey, value, subtitle, drill) {
   };
 }
 
+// Actions for playing/enqueuing the whole set the current view shows (an
+// artist, an album, a genre, a folder, …) — see `setSetActions`. Starts
+// hidden; the load functions attach the target when the view is scoped to
+// exactly one set.
+function setActionsHtml() {
+  return `
+    <div class="set-actions" data-set-actions hidden>
+      <button type="button" class="set-play" data-set-act="play" title="Play all">${icon("play", 16)} Play all</button>
+      <button type="button" class="row-btn" data-set-act="enqueue-next" title="Enqueue all next" aria-label="Enqueue all next">${icon("enqueueNext", 16)}</button>
+      <button type="button" class="row-btn" data-set-act="enqueue-end" title="Enqueue all at end" aria-label="Enqueue all at end">${icon("enqueueEnd", 16)}</button>
+    </div>`;
+}
+
+// Spoken description of the set a collection frame scopes to, for the
+// Play all tooltip.
+function collectionHint(type, value) {
+  switch (type) {
+    case "artist":
+      return `Play all songs by ${value}`;
+    case "albumartist":
+      return `Play all songs by album artist ${value}`;
+    case "album":
+      return `Play all songs in album ${value}`;
+    case "genre":
+      return `Play all songs in the ${value} genre`;
+    case "date":
+      return `Play all songs from ${value}`;
+    default:
+      return `Play all songs tagged ${value}`;
+  }
+}
+
 function rowHtml(data, index) {
   const iconName =
     data.icon ?? (data.kind === "dir" ? "folder" : data.kind === "value" ? "music" : "file");
@@ -277,11 +309,17 @@ export function mountLibrary(container, navigate, initialRoute) {
       </nav>
       <div class="library-body">
         <section class="lib-pane" data-pane="browse">
-          <nav class="breadcrumb" aria-label="Breadcrumb" data-browse-crumb></nav>
+          <div class="pane-header">
+            <nav class="breadcrumb" aria-label="Breadcrumb" data-browse-crumb></nav>
+            ${setActionsHtml()}
+          </div>
           <div class="list" data-browse-list></div>
         </section>
         <section class="lib-pane" data-pane="collections" hidden>
-          <nav class="breadcrumb" aria-label="Breadcrumb" data-coll-crumb></nav>
+          <div class="pane-header">
+            <nav class="breadcrumb" aria-label="Breadcrumb" data-coll-crumb></nav>
+            ${setActionsHtml()}
+          </div>
           <div class="list" data-coll-list></div>
         </section>
         <section class="lib-pane" data-pane="search" hidden>
@@ -310,6 +348,46 @@ export function mountLibrary(container, navigate, initialRoute) {
   const collList = container.querySelector("[data-coll-list]");
   const searchCrumb = container.querySelector("[data-search-crumb]");
   const searchList = container.querySelector("[data-search-list]");
+  const browseActions = container.querySelector('[data-pane="browse"] [data-set-actions]');
+  const collActions = container.querySelector('[data-pane="collections"] [data-set-actions]');
+
+  // Attach (or clear) the set-level play/enqueue actions. The target rides on
+  // the element so the click handler below reads whatever is current.
+  function setSetActions(group, target, hint) {
+    if (!group) return;
+    group._target = target || null;
+    group.hidden = !target;
+    if (target) {
+      // Playing a set replaces the queue; say so before the click, not after.
+      group.querySelector("[data-set-act=play]").title = `${hint} (replaces the queue)`;
+    }
+  }
+
+  async function runSetAction(group, act) {
+    const target = group._target;
+    if (!target) return;
+    const buttons = [...group.querySelectorAll("button")];
+    buttons.forEach((button) => (button.disabled = true));
+    try {
+      await post("/queue/add", {
+        targets: [target],
+        play: act === "play",
+        position: act === "enqueue-next" ? "after_current" : "end",
+      });
+    } catch (err) {
+      toast(err?.message || String(err));
+    } finally {
+      buttons.forEach((button) => (button.disabled = false));
+    }
+  }
+
+  for (const group of [browseActions, collActions]) {
+    group?.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-set-act]");
+      if (!button || button.disabled) return;
+      runSetAction(group, button.dataset.setAct);
+    });
+  }
 
   const browseStore = { rows: [] };
   const collStore = { rows: [] };
@@ -389,6 +467,8 @@ export function mountLibrary(container, navigate, initialRoute) {
     const token = ++browseToken;
     renderBrowseBreadcrumb(browsePath);
     setMessage(browseList, browseStore, "Loading…");
+    // A stale target must not survive into the new directory's load.
+    setSetActions(browseActions, null);
     try {
       const browse = await get("/browse", { path: browsePath || undefined });
       if (token !== browseToken) return;
@@ -410,6 +490,11 @@ export function mountLibrary(container, navigate, initialRoute) {
       }
       rows.push(...browse.directories.map(dirData), ...browse.files.map(fileData));
       setRows(browseList, browseStore, rows);
+      // MPD's `add` on a directory is recursive, so a folder target covers the
+      // whole subtree. The library root is not one set — no actions there.
+      if (browsePath) {
+        setSetActions(browseActions, { path: browsePath }, `Play all songs in ${browsePath}`);
+      }
     } catch (err) {
       if (token !== browseToken) return;
       setMessage(browseList, browseStore, err.message, "error", () => loadBrowse());
@@ -462,6 +547,8 @@ export function mountLibrary(container, navigate, initialRoute) {
   async function loadCollection() {
     const token = ++collToken;
     renderCollBreadcrumb();
+    // A stale target must not survive into the next frame's load.
+    setSetActions(collActions, null);
     if (!collStack.length) {
       setMessage(collList, collStore, "Choose a collection");
       return;
@@ -471,6 +558,7 @@ export function mountLibrary(container, navigate, initialRoute) {
     const type = collStack[0].key;
     try {
       if (collStack.length === 1) {
+        // Top level lists collection values, not one set: no actions.
         const values = await get("/list", { type });
         if (token !== collToken) return;
         setRows(collList, collStore, values.map((value) => valueData(type, value, "", true)));
@@ -490,12 +578,24 @@ export function mountLibrary(container, navigate, initialRoute) {
           if (token !== collToken) return;
           setRows(collList, collStore, hits.map(hitData));
         }
+        // One frame in: the whole collection value is the set — every song by
+        // the artist, in the album, in the genre, …
+        setSetActions(collActions, { [type]: value }, collectionHint(type, value));
       } else {
         const parentValue = collStack[1].value;
         const album = collStack[2].value;
         const hits = await get("/search", { [type]: parentValue, album });
         if (token !== collToken) return;
         setRows(collList, collStore, hits.map(hitData));
+        // An album reached through an artist or album-artist frame: the
+        // compound target scopes the album by that artist, so same-named
+        // albums by different artists stay apart. (`type` is the frame's tag
+        // — only "artist" and "albumartist" can drill to a third frame.)
+        setSetActions(
+          collActions,
+          { album, [type]: parentValue },
+          `Play all songs in album ${album} by ${parentValue}`
+        );
       }
     } catch (err) {
       if (token !== collToken) return;

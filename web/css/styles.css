@@ -476,6 +476,34 @@ button.crumb:hover { color: var(--fg); background: var(--bg-elev); }
 .crumb.current { color: var(--fg); }
 .sep { color: var(--fg-dim); opacity: 0.6; }
 
+/* Breadcrumb plus the set-level play/enqueue actions for the current view. */
+.pane-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pane-header .breadcrumb { flex: 1; min-width: 0; }
+.set-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.set-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--accent-dim);
+  border-radius: 999px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.set-play svg { fill: currentColor; }
+.set-play:hover { background: rgba(230, 162, 60, 0.12); }
+.set-play:disabled { opacity: 0.4; }
+
 .list { display: grid; gap: 4px; }
 .row {
   display: grid;
