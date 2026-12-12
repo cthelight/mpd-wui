@@ -57,6 +57,7 @@ impl AppState {
 /// `mpd-wui` binary so this crate stays free of web assets.
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/health", get(routes::status::health))
         .route("/api/status", get(routes::status::status))
         .route("/api/playlist", get(routes::status::playlist))
         .route("/api/capabilities", get(routes::status::capabilities))

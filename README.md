@@ -76,6 +76,7 @@ use) and rely on `MPD_PASSWORD` for the MPD bridge itself.
 
 | Method | Path                                        | Purpose                         |
 | ------ | ------------------------------------------- | ------------------------------- |
+| GET    | `/api/health`                               | Liveness probe (container health check) |
 | GET    | `/api/status`                               | Status and current song         |
 | GET    | `/api/playlist`                             | Full playlist                   |
 | GET    | `/api/browse?path=`                         | Browse a directory              |
@@ -127,6 +128,16 @@ The compose file maps the container port to `${PORT:-8080}` and forwards
 The image is multi-stage: the binary is built for musl (statically linked)
 and copied into a non-root `scratch` container, so the image is the single
 binary and nothing else.
+
+The image carries a Docker `HEALTHCHECK`. A scratch image has no shell or
+curl, so the binary probes itself: `mpd-wui healthcheck` issues a bare HTTP
+GET to `/api/health` over loopback and exits non-zero unless the server
+answers 2xx. Compose inherits the definition, so `docker ps` and
+`docker compose ps` report container health with no extra configuration.
+The probe is liveness-only: it fails when the web server stops answering,
+not when MPD is unreachable — the client reconnects on its own, and
+restarting the UI would not fix an MPD outage. `docker stop` drains
+in-flight requests for up to five seconds, then exits.
 
 ## Development
 

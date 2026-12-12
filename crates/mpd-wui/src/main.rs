@@ -7,7 +7,7 @@ use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -18,6 +18,14 @@ use mpd_web::WebConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Container health probe (the Dockerfile's HEALTHCHECK). Handled before
+    // any startup work: the probe must not depend on MPD, on config
+    // validity beyond its own address, or on the logging setup — and it
+    // must not interfere with the server's own concerns.
+    if env::args().nth(1).as_deref() == Some("healthcheck") {
+        return healthcheck().await;
+    }
+
     let mpd_host = env::var("MPD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let mpd_port: u16 = env::var("MPD_PORT")
         .unwrap_or_else(|_| "6600".into())
@@ -120,6 +128,76 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     ctrl_c.await.expect("failed to listen for SIGINT");
+}
+
+/// Deadline for the health probe's single attempt. Docker's `--timeout` (5s)
+/// is deliberately longer, so a wedged probe records this binary's own error
+/// message in the health log instead of a bare Docker timeout.
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The container's health probe (the Dockerfile `HEALTHCHECK` runs it).
+///
+/// A scratch image has no shell and no curl, so the binary carries its own
+/// probe: a bare HTTP GET to `/api/health` over loopback with a hard
+/// deadline, exiting 0 on a 2xx answer and 1 otherwise — Docker turns the
+/// exit code into the container's health state. The probe is independent of
+/// MPD (see the `/api/health` handler for why).
+async fn healthcheck() -> anyhow::Result<()> {
+    // Dial the loopback face of the configured bind address: 0.0.0.0 and ::
+    // are bind-any addresses, not dial targets.
+    let bind = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0".into());
+    let host = match bind.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        other => other,
+    };
+    let port: u16 = env::var("PORT")
+        .unwrap_or_else(|_| "8080".into())
+        .parse()
+        .context("PORT must be a valid port")?;
+    let addr = SocketAddr::from((
+        host.parse::<IpAddr>()
+            .context("BIND_ADDR must be a valid IP address")?,
+        port,
+    ));
+
+    let response = tokio::time::timeout(HEALTHCHECK_TIMEOUT, async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("healthcheck: cannot reach {addr}"))?;
+        // Connection: close — the server answers and hangs up, so reading to
+        // EOF collects the whole (tiny) response in one go. The byte cap is
+        // only insurance against something else answering on the port.
+        stream
+            .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut buf = Vec::new();
+        stream.take(64 * 1024).read_to_end(&mut buf).await?;
+        Ok::<_, anyhow::Error>(buf)
+    })
+    .await
+    .with_context(|| {
+        format!("healthcheck: no answer from {addr} within {HEALTHCHECK_TIMEOUT:?}")
+    })??;
+
+    let text = String::from_utf8_lossy(&response);
+    let status = text.lines().next().unwrap_or_default();
+    let code: Option<u16> = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok());
+    match code {
+        Some(c) if (200..300).contains(&c) => Ok(()),
+        _ => bail!(
+            "healthcheck failed: {addr} answered with {:?}",
+            if text.is_empty() {
+                "<no response>"
+            } else {
+                status
+            }
+        ),
+    }
 }
 
 /// Static assets for the frontend; unknown `/api/` paths get a JSON 404

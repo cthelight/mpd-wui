@@ -155,3 +155,13 @@ ENV PORT=8080 \
 EXPOSE 8080
 
 ENTRYPOINT ["/mpd-wui"]
+
+# Liveness probe. A scratch image has no shell and no curl, so the binary
+# carries its own probe: a bare HTTP GET to /api/health over loopback that
+# exits non-zero unless the server answers 2xx (Docker turns the exit code
+# into the container's health state). The probe deliberately does not touch
+# MPD: an MPD outage self-heals (the client reconnects with backoff), so
+# failing on it would mark healthy containers unhealthy. Compose inherits
+# this definition — no extra configuration anywhere.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/mpd-wui", "healthcheck"]

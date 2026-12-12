@@ -13,6 +13,7 @@ This repository's container image runs **mpd-wui and nothing else**: a [`FROM sc
 - **Search without a database** — library search runs in-process over a snapshot of your whole collection; nothing to configure, nothing to migrate.
 - **Multi-arch** — one tag for `linux/amd64`, `linux/arm64` and `linux/arm/v7`.
 - **No volumes, no state** — caches live in memory and drop automatically when MPD reports a database change.
+- **Built-in health check** — `docker ps` and `docker compose ps` report container health out of the box: the binary probes its own `/api/health` endpoint (a scratch image has no shell or curl to probe with). The probe covers the web server, not MPD — an MPD outage self-heals via automatic reconnect.
 
 ## Quick start
 

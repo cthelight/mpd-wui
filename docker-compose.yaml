@@ -12,4 +12,6 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # The image's HEALTHCHECK (the binary probes its own /api/health) is
+    # inherited: `docker compose ps` reports container health as-is.
     restart: unless-stopped
