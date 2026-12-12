@@ -36,16 +36,35 @@ pub struct OptionsReq {
 
 /// A queue add target. The frontend sends exactly one key per object:
 /// `{"path": ...}` for files/folders, or a collection tag such as
-/// `{"artist": ...}`, `{"album": ...}`, etc.
+/// `{"artist": ...}`, `{"album": ...}`, etc. An album target may carry an
+/// additional `albumartist` key to scope it to one artist's album.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum QueueTarget {
-    Path { path: String },
-    Artist { artist: String },
-    Album { album: String },
-    AlbumArtist { albumartist: String },
-    Genre { genre: String },
-    Date { date: String },
+    Path {
+        path: String,
+    },
+    Artist {
+        artist: String,
+    },
+    /// Declared ahead of `AlbumArtist` on purpose: untagged deserialization
+    /// ignores unknown fields, so a `{"album": ..., "albumartist": ...}`
+    /// object would otherwise match the album-artist-only variant too.
+    Album {
+        album: String,
+        /// Optional scope: only songs whose AlbumArtist also matches.
+        #[serde(default)]
+        albumartist: Option<String>,
+    },
+    AlbumArtist {
+        albumartist: String,
+    },
+    Genre {
+        genre: String,
+    },
+    Date {
+        date: String,
+    },
 }
 
 /// Where added songs are placed in the queue.
@@ -113,4 +132,59 @@ pub struct PartitionReq {
 pub struct PartitionsResp {
     pub current: String,
     pub partitions: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_target_deserializes_every_variant() {
+        let cases = [
+            (r#"{"path": "a/b.flac"}"#, "Path"),
+            (r#"{"artist": "A"}"#, "Artist"),
+            (r#"{"album": "X"}"#, "Album"),
+            (r#"{"album": "X", "albumartist": "Y"}"#, "Album"),
+            (r#"{"albumartist": "Y"}"#, "AlbumArtist"),
+            (r#"{"genre": "G"}"#, "Genre"),
+            (r#"{"date": "2024"}"#, "Date"),
+        ];
+        for (json, expected) in cases {
+            let target: QueueTarget = match serde_json::from_str(json) {
+                Ok(target) => target,
+                Err(err) => panic!("failed to parse {json}: {err}"),
+            };
+            let variant = match target {
+                QueueTarget::Path { .. } => "Path",
+                QueueTarget::Artist { .. } => "Artist",
+                QueueTarget::Album { .. } => "Album",
+                QueueTarget::AlbumArtist { .. } => "AlbumArtist",
+                QueueTarget::Genre { .. } => "Genre",
+                QueueTarget::Date { .. } => "Date",
+            };
+            assert_eq!(variant, expected, "for {json}");
+        }
+    }
+
+    #[test]
+    fn queue_target_album_scope() {
+        // Untagged enums ignore unknown fields, so variant declaration order
+        // decides: an album+album-artist object must land on Album (scoped),
+        // not on the album-artist-only variant.
+        let scoped: QueueTarget =
+            serde_json::from_str(r#"{"album": "X", "albumartist": "Y"}"#).expect("parses");
+        match scoped {
+            QueueTarget::Album { album, albumartist } => {
+                assert_eq!(album, "X");
+                assert_eq!(albumartist.as_deref(), Some("Y"));
+            }
+            other => panic!("expected scoped Album, got {other:?}"),
+        }
+        // Album-only still parses with no scope.
+        let plain: QueueTarget = serde_json::from_str(r#"{"album": "X"}"#).expect("parses");
+        match plain {
+            QueueTarget::Album { albumartist, .. } => assert_eq!(albumartist, None),
+            other => panic!("expected Album, got {other:?}"),
+        }
+    }
 }

@@ -798,10 +798,13 @@ fn remove_range(playlist: &mut Vec<FieldList>, spec: &str) {
     }
 }
 
-/// The tag name of a single-clause search filter, e.g. `(Artist == "A")`.
+/// The tag name of the filter's first clause, e.g. `(Artist == "A")`.
+/// Compound filters wrap each clause in its own parens —
+/// `((Album == 'X') AND (AlbumArtist == 'Y'))` — so the first clause's
+/// leading paren is trimmed too.
 fn filter_tag(rest: &str) -> Option<&str> {
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
-    inner.split(' ').next()
+    inner.trim_start_matches(['(', ' ']).split(' ').next()
 }
 
 /// Number of item groups carrying a field with the given tag.

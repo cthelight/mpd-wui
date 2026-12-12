@@ -165,18 +165,30 @@ async fn validate_target(client: &MpdClient, target: &QueueTarget) -> Result<(),
                 Err(ApiError::not_found(format!("no such path: {path}")))
             }
         },
-        QueueTarget::Artist { artist } => count_target(client, "Artist", artist).await,
-        QueueTarget::Album { album } => count_target(client, "Album", album).await,
-        QueueTarget::AlbumArtist { albumartist } => {
-            count_target(client, "AlbumArtist", albumartist).await
+        QueueTarget::Artist { artist } => count_pairs(client, &[("Artist", artist.as_str())]).await,
+        QueueTarget::Album { album, albumartist } => {
+            count_pairs(client, &album_pairs(album, albumartist.as_deref())).await
         }
-        QueueTarget::Genre { genre } => count_target(client, "Genre", genre).await,
-        QueueTarget::Date { date } => count_target(client, "Date", date).await,
+        QueueTarget::AlbumArtist { albumartist } => {
+            count_pairs(client, &[("AlbumArtist", albumartist.as_str())]).await
+        }
+        QueueTarget::Genre { genre } => count_pairs(client, &[("Genre", genre.as_str())]).await,
+        QueueTarget::Date { date } => count_pairs(client, &[("Date", date.as_str())]).await,
     }
 }
 
-async fn count_target(client: &MpdClient, tag: &str, value: &str) -> Result<(), ApiError> {
-    let (songs, _) = client.count(&[(tag, value)], "==").await?;
+/// The MPD filter pairs for an album target: the album itself plus the
+/// optional album-artist scope (an empty scope contributes no clause).
+fn album_pairs<'a>(album: &'a str, albumartist: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut pairs = vec![("Album", album)];
+    if let Some(aa) = albumartist.filter(|aa| !aa.is_empty()) {
+        pairs.push(("AlbumArtist", aa));
+    }
+    pairs
+}
+
+async fn count_pairs(client: &MpdClient, pairs: &[(&str, &str)]) -> Result<(), ApiError> {
+    let (songs, _) = client.count(pairs, "==").await?;
     if songs == 0 {
         Err(ApiError::bad_request("no matching tracks"))
     } else {
@@ -227,8 +239,10 @@ async fn add_target(client: &MpdClient, target: &QueueTarget) -> Result<(), ApiE
                 .searchadd(&[("Artist", artist.as_str())], "==")
                 .await?
         }
-        QueueTarget::Album { album } => {
-            client.searchadd(&[("Album", album.as_str())], "==").await?
+        QueueTarget::Album { album, albumartist } => {
+            client
+                .searchadd(&album_pairs(album, albumartist.as_deref()), "==")
+                .await?
         }
         QueueTarget::AlbumArtist { albumartist } => {
             client

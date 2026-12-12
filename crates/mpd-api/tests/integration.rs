@@ -656,6 +656,39 @@ async fn queue_add_play_replaces_queue_with_new_songs() {
 }
 
 #[tokio::test]
+async fn queue_add_scoped_album_target_succeeds() {
+    // The mock ignores filter values, so this exercises the plumbing of the
+    // compound album+albumartist target: it deserializes as the scoped Album
+    // variant, passes validation (count > 0) and lands in the queue.
+    let initial = wipe_state(
+        vec![],
+        vec![fields(&[
+            ("file", "s/a.flac"),
+            ("Id", "900"),
+            ("Album", "X"),
+            ("AlbumArtist", "Y"),
+        ])],
+    );
+    let (router, _state, _mock) = app_with(initial).await;
+
+    let (status, _, _body) = call(
+        &router,
+        post_json(
+            "/api/queue/add",
+            &json!({"targets": [{"album": "X", "albumartist": "Y"}], "play": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, body) = call(&router, get("/api/playlist")).await;
+    assert_eq!(status, StatusCode::OK);
+    let songs = as_json(&body).as_array().expect("array").clone();
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0]["file"], "s/a.flac");
+}
+
+#[tokio::test]
 async fn queue_add_play_empty_collection_rejected_before_wipe() {
     // No search results: the target would add nothing, so the request is a
     // client error and the queue must be left untouched.
