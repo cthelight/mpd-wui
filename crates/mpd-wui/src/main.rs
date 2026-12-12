@@ -72,17 +72,28 @@ async fn main() -> anyhow::Result<()> {
     // The drain is capped: open WebSocket connections never close on their
     // own, so an unbounded drain would only end in SIGKILL after the
     // container's grace period anyway.
+    //
+    // The cap arms when the shutdown signal arrives, not around the server
+    // as a whole: a timeout wrapping `serve` itself would end a healthy
+    // server's life SHUTDOWN_DRAIN after every start (it once did — the
+    // process exited five seconds in, signal or not). The watchdog exits
+    // outright when the cap expires: the remaining connections are being
+    // abandoned anyway, and an exit call cannot be held up by connection
+    // tasks that outlive the serve future.
     let shutdown = async {
         shutdown_signal().await;
         tracing::info!("shutdown signal received; draining in-flight requests");
+        tokio::spawn(async {
+            tokio::time::sleep(SHUTDOWN_DRAIN).await;
+            tracing::warn!(
+                "drain timed out after {SHUTDOWN_DRAIN:?}; closing remaining connections"
+            );
+            std::process::exit(0);
+        });
     };
-    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-    match tokio::time::timeout(SHUTDOWN_DRAIN, serve).await {
-        Ok(result) => result?,
-        Err(_) => tracing::warn!(
-            "drain timed out after {SHUTDOWN_DRAIN:?}; closing remaining connections"
-        ),
-    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
     tracing::info!("stopped");
 
     Ok(())
