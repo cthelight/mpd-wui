@@ -4,6 +4,12 @@ import { icon } from "./icons.js";
 import { formatTime } from "./nowplaying.js";
 import { escapeHtml, toast, confirmDialog } from "./util.js";
 
+// Queues can be very large; render in pages (same pattern as the library) so
+// the DOM is not flooded with thousands of rows at once.
+const PAGE = 200;
+
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
 function title(song) {
   return song.title || song.file.split("/").pop() || song.file || "Unknown track";
 }
@@ -59,6 +65,8 @@ export function mountQueue(container, state) {
   list.appendChild(dropSlot);
 
   let songs = [];
+  let shown = PAGE;
+  let firstRender = true;
   let version = null;
   let refreshToken = 0;
   let dragging = null;
@@ -86,27 +94,120 @@ export function mountQueue(container, state) {
     rectScrollTop = null;
   };
 
+  // Remember which control had focus so a full re-render (which happens on
+  // every queue version bump) does not drop a keyboard user to the top of
+  // the document. Matched by stable playlist id, falling back to the row
+  // index — after a removal that makes the next song take the slot, so
+  // repeated removes keep the focus on an actionable button.
+  function captureFocus() {
+    const active = document.activeElement;
+    if (!active || !list.contains(active)) return null;
+    const row = active.closest(".queue-row");
+    if (!row) return null;
+    const act = active.dataset.rowAct ?? (active.classList.contains("queue-handle") ? "handle" : null);
+    if (!act) return null;
+    return { id: row.dataset.id, index: row.dataset.index, act };
+  }
+
+  function restoreFocus(saved) {
+    if (!saved) return;
+    const byId = saved.id !== "" ? list.querySelector(`.queue-row[data-id="${saved.id}"]`) : null;
+    const row = byId || list.querySelector(`.queue-row[data-index="${saved.index}"]`);
+    if (!row) return;
+    const target =
+      saved.act === "handle"
+        ? row.querySelector(".queue-handle")
+        : row.querySelector(`[data-row-act="${saved.act}"]`);
+    target?.focus();
+  }
+
+  // Total and remaining playtime: the current song contributes only what is
+  // left of it; with nothing playing the whole queue is still ahead.
+  function updateFooter() {
+    const n = songs.length;
+    if (!n) {
+      count.textContent = "Queue is empty";
+      return;
+    }
+    const total = songs.reduce((sum, song) => sum + (Number(song.time) || 0), 0);
+    let left = total;
+    const idx = songs.findIndex((song) => song.id === currentId());
+    if (idx >= 0) {
+      const elapsed = Number(state.snapshot?.status?.elapsed) || 0;
+      const rest = songs.slice(idx).reduce((sum, song) => sum + (Number(song.time) || 0), 0);
+      left = Math.max(0, rest - Math.min(elapsed, Number(songs[idx].time) || 0));
+    }
+    const units = n === 1 ? "track" : "tracks";
+    count.textContent = `${n} ${units} · ${formatTime(total)} total · ${formatTime(left)} left`;
+  }
+
+  function appendShowMore() {
+    list.querySelector(".show-more")?.remove();
+    const visible = Math.min(shown, songs.length);
+    const remaining = songs.length - visible;
+    if (remaining <= 0) return;
+    const button = document.createElement("button");
+    button.className = "show-more";
+    button.type = "button";
+    button.textContent = `Show ${Math.min(PAGE, remaining)} more (${remaining} left)`;
+    button.addEventListener("click", () => {
+      const start = shown;
+      shown = Math.min(songs.length, shown + PAGE);
+      // Insert before the (hidden) drop slot so the slot stays last.
+      dropSlot.insertAdjacentHTML(
+        "beforebegin",
+        songs.slice(start, shown).map((song, i) => rowHtml(song, start + i, currentId(), songs.length)).join("")
+      );
+      appendShowMore();
+      refreshRects();
+    });
+    list.appendChild(button);
+  }
+
+  // Bring the current row into view. "nearest" moves the minimum so playback
+  // following does not yank the view while the user browses; the initial
+  // mount centers instead, to orient.
+  function scrollToCurrentRow(block) {
+    if (container.hidden) return;
+    const row = list.querySelector(".queue-row.current");
+    row?.scrollIntoView({ block, behavior: reduceMotion.matches ? "auto" : "smooth" });
+  }
+
   function render() {
-    list.innerHTML = songs.map((song, i) => rowHtml(song, i, currentId(), songs.length)).join("");
+    const focus = captureFocus();
+    list.innerHTML = songs
+      .slice(0, Math.min(shown, songs.length))
+      .map((song, i) => rowHtml(song, i, currentId(), songs.length))
+      .join("");
     // render() wipes the list; re-home the drop slot and drop any pending target.
     // A live drag re-places the slot on the next dragover.
     list.appendChild(dropSlot);
     dropSlot.hidden = true;
     dropTarget = null;
-    count.textContent = `${songs.length} tracks`;
+    appendShowMore();
+    updateFooter();
+    restoreFocus(focus);
+    if (firstRender) {
+      firstRender = false;
+      scrollToCurrentRow("center");
+    }
     refreshRects();
   }
 
   // A snapshot with an unchanged playlist version only moves the playhead
   // (MPD does not bump the version when a track starts), so patch the
-  // highlight instead of re-rendering the whole list.
+  // highlight instead of re-rendering the whole list. Returns true when the
+  // highlighted song actually changed.
   function patchCurrent() {
     const id = currentId();
     const was = list.querySelector(".queue-row.current");
-    if (was && id != null && was.dataset.id === String(id)) return;
+    if (was && id != null && was.dataset.id === String(id)) return false;
     if (was) was.classList.remove("current");
-    if (id == null) return;
-    list.querySelector(`.queue-row[data-id="${id}"]`)?.classList.add("current");
+    if (id == null) return false;
+    const row = list.querySelector(`.queue-row[data-id="${id}"]`);
+    if (!row) return false;
+    row.classList.add("current");
+    return true;
   }
 
   async function refresh() {
@@ -115,6 +216,8 @@ export function mountQueue(container, state) {
       const page = await get("/playlist");
       if (token !== refreshToken) return;
       songs = page;
+      // Keep any expansion the user made, clamped to what is left.
+      shown = Math.min(shown, Math.max(PAGE, songs.length));
       render();
     } catch (err) {
       if (token !== refreshToken) return;
@@ -337,11 +440,26 @@ export function mountQueue(container, state) {
       if (version === null || newVersion !== version) {
         version = newVersion;
         refresh();
+        return;
+      }
+      // Version unchanged: only the playhead moved. Highlight the new current
+      // song and follow it — expanding the rendered pages first when the
+      // current song sits beyond them.
+      const prevId = list.querySelector(".queue-row.current")?.dataset.id ?? null;
+      const idx = songs.findIndex((song) => song.id === currentId());
+      if (idx >= shown) {
+        shown = Math.max(shown, Math.ceil((idx + 1) / PAGE) * PAGE);
+        render();
       } else {
         patchCurrent();
       }
+      const nowId = list.querySelector(".queue-row.current")?.dataset.id ?? null;
+      if (nowId !== prevId) scrollToCurrentRow("nearest");
     },
-    progress() {},
+    // Keep the remaining-time readout in step with the playhead.
+    progress() {
+      updateFooter();
+    },
     refresh,
   };
 }
