@@ -35,7 +35,14 @@ let mpdUp = false;
 
 function setMpd(up, message) {
   mpdUp = up;
-  connEl?.classList.toggle("up", up);
+  // The dot is color-only, so carry the state in an accessible label (and a
+  // tooltip) as well; the banner below announces the outage as a live region.
+  const label = up ? "MPD connected" : `MPD unreachable${message ? `: ${message}` : ""}`;
+  if (connEl) {
+    connEl.classList.toggle("up", up);
+    connEl.setAttribute("aria-label", label);
+    connEl.title = label;
+  }
   if (!bannerEl) return;
   if (up) {
     bannerEl.hidden = true;
