@@ -1,6 +1,9 @@
 # Rust
 target/
 
+# Build artifacts (make build / make release output)
+dist/
+
 # Plan / reference (local only)
 PLAN.md
 
