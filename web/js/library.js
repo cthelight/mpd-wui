@@ -86,7 +86,12 @@ function hitData(hit) {
       title: hit.name,
       subtitle: [hit.artist, `${hit.count} tracks`].filter(Boolean).join(" — "),
       drill: true,
-      target: { album: hit.name },
+      // The row actions carry the album artist when known, matching the
+      // three-frame drill below: a same-named album by another album artist
+      // is a different set. Without the tag the hit indexes every song
+      // tagged with the album name, and the drill is the unscoped album
+      // view — so the unscoped target is the consistent one there.
+      target: hit.artist ? { album: hit.name, albumartist: hit.artist } : { album: hit.name },
       nav: { type: "album", album: hit.name, albumartist: hit.artist ?? null },
     };
   }
@@ -96,10 +101,13 @@ function hitData(hit) {
   return row;
 }
 
-function valueData(targetKey, value, subtitle, drill) {
+function valueData(targetKey, value, subtitle, drill, scope) {
   return {
     kind: "value",
-    target: targetForValue(targetKey, value),
+    // `scope` carries the frame's tag constraint (e.g. the artist an album
+    // is listed under) so the row's play/enqueue actions target exactly
+    // what the frame shows, not every value with the same name.
+    target: { ...targetForValue(targetKey, value), ...scope },
     title: value,
     subtitle,
     drill,
@@ -491,8 +499,10 @@ export function mountLibrary(container, navigate, initialRoute) {
       rows.push(...browse.directories.map(dirData), ...browse.files.map(fileData));
       setRows(browseList, browseStore, rows);
       // MPD's `add` on a directory is recursive, so a folder target covers the
-      // whole subtree. The library root is not one set — no actions there.
-      if (browsePath) {
+      // whole subtree. The library root is not one set — no actions there —
+      // and neither is an empty folder: the add would contribute nothing and
+      // the backend rejects it. (The ".." row is not content.)
+      if (browsePath && browse.directories.length + browse.files.length) {
         setSetActions(browseActions, { path: browsePath }, `Play all songs in ${browsePath}`);
       }
     } catch (err) {
@@ -564,36 +574,46 @@ export function mountLibrary(container, navigate, initialRoute) {
         setRows(collList, collStore, values.map((value) => valueData(type, value, "", true)));
       } else if (collStack.length === 2) {
         const value = collStack[1].value;
+        let rows;
         if (type === "artist" || type === "albumartist") {
           const albums = await get("/list", { type: "album", [type]: value });
           if (token !== collToken) return;
           const context = type === "artist" ? `Artist: ${value}` : `Album artist: ${value}`;
-          setRows(
-            collList,
-            collStore,
-            albums.map((album) => valueData("album", album, context, true))
+          // The album rows carry the frame's scope, so their play/enqueue
+          // actions target this artist's copy of a same-named album.
+          rows = albums.map((album) =>
+            valueData("album", album, context, true, { [type]: value })
           );
         } else {
           const hits = await get("/search", { [type]: value });
           if (token !== collToken) return;
-          setRows(collList, collStore, hits.map(hitData));
+          rows = hits.map(hitData);
         }
+        setRows(collList, collStore, rows);
         // One frame in: the whole collection value is the set — every song by
-        // the artist, in the album, in the genre, …
-        setSetActions(collActions, { [type]: value }, collectionHint(type, value));
+        // the artist, in the album, in the genre, … An empty frame renders no
+        // rows and the backend rejects a target that adds no songs, so the
+        // actions stay hidden rather than offering a guaranteed-error button.
+        setSetActions(
+          collActions,
+          rows.length ? { [type]: value } : null,
+          collectionHint(type, value)
+        );
       } else {
         const parentValue = collStack[1].value;
         const album = collStack[2].value;
         const hits = await get("/search", { [type]: parentValue, album });
         if (token !== collToken) return;
-        setRows(collList, collStore, hits.map(hitData));
+        const rows = hits.map(hitData);
+        setRows(collList, collStore, rows);
         // An album reached through an artist or album-artist frame: the
         // compound target scopes the album by that artist, so same-named
         // albums by different artists stay apart. (`type` is the frame's tag
         // — only "artist" and "albumartist" can drill to a third frame.)
+        // Hidden when the frame rendered nothing — see the level-2 note.
         setSetActions(
           collActions,
-          { album, [type]: parentValue },
+          rows.length ? { album, [type]: parentValue } : null,
           `Play all songs in album ${album} by ${parentValue}`
         );
       }
