@@ -10,6 +10,7 @@
 </head>
 <body>
   <div id="app">
+    <button class="skip-link" type="button" data-skip>Skip to content</button>
     <header class="topbar">
       <span class="wordmark"><img class="wordmark-icon" src="/img/icon.svg" alt="" width="20" height="20" /><span class="wordmark-text">__MPD_WUI_TITLE__</span></span>
       <span id="conn" class="conn" role="img" aria-label="MPD status: checking…" title="MPD status: checking…"></span>
@@ -25,7 +26,7 @@
       <span data-banner-msg></span>
       <button class="retry" data-banner-retry type="button">Retry</button>
     </div>
-    <main id="view" class="view"></main>
+    <main id="view" class="view" tabindex="-1"></main>
     <footer class="minibar" id="minibar"></footer>
     <!-- Screen-reader announcement of track changes (visually hidden live region). -->
     <p id="np-announce" class="visually-hidden" role="status" aria-live="polite"></p>

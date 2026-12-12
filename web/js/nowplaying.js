@@ -355,20 +355,20 @@ export function mountNowPlaying(container, actions, navigate) {
 export function renderMiniPlayer(container, actions, navigate) {
   container.innerHTML = `
     <div class="mini">
-      <div class="mini-art" data-art></div>
-      <div class="mini-meta">
+      <div class="mini-art" data-art title="Show Now Playing"></div>
+      <div class="mini-meta" data-meta title="Show Now Playing">
         <span class="mini-title" data-title>Nothing playing</span>
         <span class="mini-artist" data-artist></span>
       </div>
       <div class="mini-progress">
         <span class="time" data-cur>0:00</span>
-        <input type="range" min="0" max="1000" value="0" data-seek aria-label="Seek" />
+        <input type="range" min="0" max="1000" value="0" data-seek aria-label="Seek (mini player)" />
         <span class="time" data-total>0:00</span>
       </div>
       <div class="mini-controls">
-        <button class="ctl small" data-act="previous" title="Previous" aria-label="Previous">${icon("previous", 18)}</button>
-        <button class="ctl small primary" data-act="playpause" title="Play" aria-label="Play">${icon("play", 18)}</button>
-        <button class="ctl small" data-act="next" title="Next" aria-label="Next">${icon("next", 18)}</button>
+        <button class="ctl small" data-act="previous" title="Previous (mini player)" aria-label="Previous (mini player)">${icon("previous", 18)}</button>
+        <button class="ctl small primary" data-act="playpause" title="Play (mini player)" aria-label="Play (mini player)">${icon("play", 18)}</button>
+        <button class="ctl small" data-act="next" title="Next (mini player)" aria-label="Next (mini player)">${icon("next", 18)}</button>
       </div>
     </div>
   `;

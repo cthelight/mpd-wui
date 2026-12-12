@@ -165,9 +165,23 @@ function setRows(list, store, rows) {
   appendShowMore(list, store);
 }
 
-function setMessage(list, store, message, className = "empty") {
+function setMessage(list, store, message, className = "empty", onRetry) {
   store.rows = [];
-  list.innerHTML = `<div class="${className}">${escapeHtml(message)}</div>`;
+  const box = document.createElement("div");
+  box.className = className;
+  box.textContent = message;
+  list.innerHTML = "";
+  list.append(box);
+  // Errors get a retry affordance: without one, a failed load is a dead end
+  // until the user happens to switch tabs and back.
+  if (onRetry) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "retry-link";
+    button.textContent = "Retry";
+    button.addEventListener("click", onRetry);
+    list.append(button);
+  }
 }
 
 async function queueTarget(target, play, button, position = "end") {
@@ -243,6 +257,7 @@ function bindList(list, store, onDrill) {
 export function mountLibrary(container, navigate, initialRoute) {
   container.innerHTML = `
     <section class="library">
+      <h1 class="visually-hidden">Library</h1>
       <div class="library-search">
         <label class="search-box">
           ${icon("search", 18)}
@@ -393,7 +408,7 @@ export function mountLibrary(container, navigate, initialRoute) {
       setRows(browseList, browseStore, rows);
     } catch (err) {
       if (token !== browseToken) return;
-      setMessage(browseList, browseStore, err.message, "error");
+      setMessage(browseList, browseStore, err.message, "error", () => loadBrowse());
     }
   }
 
@@ -480,7 +495,7 @@ export function mountLibrary(container, navigate, initialRoute) {
       }
     } catch (err) {
       if (token !== collToken) return;
-      setMessage(collList, collStore, err.message, "error");
+      setMessage(collList, collStore, err.message, "error", () => loadCollection());
     }
   }
 
@@ -571,7 +586,7 @@ export function mountLibrary(container, navigate, initialRoute) {
         setRows(searchList, searchStore, hits.map(hitData));
       } catch (err) {
         if (err.name === "AbortError") return;
-        setMessage(searchList, searchStore, err.message, "error");
+        setMessage(searchList, searchStore, err.message, "error", () => startSearch(query));
       }
     }, 250);
   }

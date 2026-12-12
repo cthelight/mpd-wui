@@ -39,7 +39,7 @@ function rowHtml(song, index, currentId, total) {
   `;
 }
 
-export function mountQueue(container, state) {
+export function mountQueue(container, state, navigate) {
   container.innerHTML = `
     <section class="queue-view">
       <header class="queue-header">
@@ -175,10 +175,23 @@ export function mountQueue(container, state) {
 
   function render() {
     const focus = captureFocus();
-    list.innerHTML = songs
-      .slice(0, Math.min(shown, songs.length))
-      .map((song, i) => rowHtml(song, i, currentId(), songs.length))
-      .join("");
+    if (!songs.length) {
+      // Empty state with a way out: the queue is only useful once something
+      // is in it, so offer the trip to the library instead of a blank list.
+      list.innerHTML = `
+        <div class="empty">
+          <p>The queue is empty.</p>
+          <button type="button" class="empty-cta" data-empty-browse>Find music in the library</button>
+        </div>`;
+      list.querySelector("[data-empty-browse]")?.addEventListener("click", () =>
+        navigate?.({ view: "library" })
+      );
+    } else {
+      list.innerHTML = songs
+        .slice(0, Math.min(shown, songs.length))
+        .map((song, i) => rowHtml(song, i, currentId(), songs.length))
+        .join("");
+    }
     // render() wipes the list; re-home the drop slot and drop any pending target.
     // A live drag re-places the slot on the next dragover.
     list.appendChild(dropSlot);
@@ -227,6 +240,12 @@ export function mountQueue(container, state) {
       const message = escapeHtml(err?.message || String(err));
       if (!songs.length) {
         list.innerHTML = `<div class="error">Failed to load queue: ${message}</div>`;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "retry-link";
+        button.textContent = "Retry";
+        button.addEventListener("click", () => refresh());
+        list.append(button);
         list.appendChild(dropSlot);
         dropSlot.hidden = true;
       } else {

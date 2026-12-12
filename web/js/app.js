@@ -223,7 +223,7 @@ function ensureView(name) {
     if (state.snapshot) view.update(state.snapshot);
     mountedViews.push(view);
   } else if (name === "queue") {
-    mountedViews.push(mountQueue(pane, state));
+    mountedViews.push(mountQueue(pane, state, navigate));
   } else if (name === "library") {
     // The pane is only mounted while it is the active view, so the current
     // route is a library route; passing it in makes a deep link apply its
@@ -378,6 +378,11 @@ tablist?.addEventListener("keydown", (event) => {
 document.querySelector(".wordmark")?.addEventListener("click", () => {
   navigate({ view: "nowplaying" });
 });
+
+// Skip link: focus the main region so keyboard users do not have to tab
+// through the whole topbar. A button (not href="#view") because the hash is
+// the app's router — a fragment link would navigate views.
+document.querySelector("[data-skip]")?.addEventListener("click", () => viewEl.focus());
 
 document.querySelector("[data-banner-retry]")?.addEventListener("click", () => {
   probeMpd();
