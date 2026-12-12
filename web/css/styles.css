@@ -230,6 +230,23 @@ input[type="range"] {
   min-width: 180px;
 }
 .volume svg { fill: currentColor; }
+/* The mute toggle is a plain icon button; pressed (muted) reads as an error
+   state so it stands out from the quiet metadata around it. */
+.volume-mute {
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  border-radius: 6px;
+}
+.volume-mute:hover { color: var(--fg); background: var(--bg-elev); }
+.volume-mute[aria-pressed="true"] { color: var(--err); }
+/* Fixed width so the layout does not jump as the number changes. */
+.volume-label {
+  min-width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85em;
+}
 
 .modes { display: flex; gap: 8px; flex-wrap: wrap; }
 .mode {

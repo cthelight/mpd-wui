@@ -7,6 +7,8 @@ const icons = {
   previous: '<path d="M18 5l-8 7 8 7z" /><path d="M6 5h2v14H6z" />',
   volume:
     '<path d="M4 9v6h4l5 5V4L8 9H4z" /><path d="M16.5 12a3.5 3.5 0 0 0-2-3.15v6.3a3.5 3.5 0 0 0 2-3.15z" />',
+  volumeMuted:
+    '<path d="M4 9v6h4l5 5V4L8 9H4z" /><path d="m19 12 2.4-2.4-1.4-1.4L17.6 10.6l-2.4-2.4-1.4 1.4 2.4 2.4-2.4 2.4 1.4 1.4 2.4-2.4 2.4 2.4 1.4-1.4z" />',
   music:
     '<path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z" />',
   artist:

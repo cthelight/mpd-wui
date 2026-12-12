@@ -159,8 +159,26 @@ function bindSeek(container, actions) {
 function bindVolume(container, actions) {
   const volume = container.querySelector("[data-volume]");
   if (!volume) return;
+  const label = container.querySelector("[data-volume-label]");
+  volume.addEventListener("input", () => {
+    // Reflect the drag immediately; the server snapshot re-syncs after.
+    if (label) label.textContent = `${volume.value}%`;
+  });
   volume.addEventListener("change", () => {
     actions.volume(Number(volume.value));
+  });
+
+  // MPD has no mute command; mute is "remember the level, set 0, restore
+  // later". The remembered level lives on the container so repeated toggles
+  // return to the same place.
+  container.querySelector("[data-volume-mute]")?.addEventListener("click", () => {
+    const current = container._volume ?? Number(volume.value) ?? 0;
+    if (current > 0) {
+      container._preMute = current;
+      actions.volume(0);
+    } else {
+      actions.volume(container._preMute || 50);
+    }
   });
 }
 
@@ -216,7 +234,24 @@ function makeUpdate(container) {
     if (playButton) setPlayButton(playButton, status.state);
 
     const volume = container.querySelector("[data-volume]");
-    if (volume) volume.value = String(status.volume || 0);
+    if (volume) {
+      // MPD volumes can exceed 100 (mixer amplification); the slider clamps
+      // its thumb, the readout shows the real level.
+      const value = Math.max(0, Math.round(Number(status.volume) || 0));
+      container._volume = value;
+      volume.value = String(Math.min(100, value));
+      const label = container.querySelector("[data-volume-label]");
+      if (label) label.textContent = `${value}%`;
+      const muteBtn = container.querySelector("[data-volume-mute]");
+      const muted = value === 0;
+      if (muteBtn && muteBtn._muted !== muted) {
+        muteBtn._muted = muted;
+        muteBtn.innerHTML = icon(muted ? "volumeMuted" : "volume", 18);
+        muteBtn.title = muted ? "Unmute" : "Mute";
+        muteBtn.setAttribute("aria-label", muted ? "Unmute" : "Mute");
+        muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+      }
+    }
 
     container.querySelectorAll("[data-opt]").forEach((button) => {
       const on = Boolean(status[button.dataset.opt]);
@@ -260,10 +295,11 @@ export function mountNowPlaying(container, actions, navigate) {
         <button class="ctl" data-act="stop" title="Stop" aria-label="Stop">${icon("stop", 20)}</button>
       </div>
       <div class="np-extra">
-        <label class="volume">
-          ${icon("volume", 18)}
+        <div class="volume">
+          <button type="button" class="volume-mute" data-volume-mute title="Mute" aria-label="Mute">${icon("volume", 18)}</button>
           <input type="range" min="0" max="100" value="0" data-volume aria-label="Volume" />
-        </label>
+          <span class="volume-label" data-volume-label>0%</span>
+        </div>
         <div class="modes">
           <button class="mode" data-opt="random">Random</button>
           <button class="mode" data-opt="repeat">Repeat</button>
