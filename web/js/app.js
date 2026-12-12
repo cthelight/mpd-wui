@@ -368,8 +368,22 @@ document.querySelector("[data-banner-retry]")?.addEventListener("click", () => {
   probeMpd();
 });
 
-function isFormTarget(target) {
-  return target?.closest?.("input, textarea, select, [contenteditable='true']");
+// Keys typed into a field must never trigger a shortcut.
+function isTextEntry(target) {
+  return Boolean(target?.closest?.("input, textarea, select, [contenteditable='true']"));
+}
+
+// Controls that consume Space/arrows natively (buttons, links, tabs, switches,
+// focusable rows). The global shortcuts must not steal those keys from them —
+// otherwise a focused button cannot be activated with Space and a focused list
+// row cannot be navigated with the arrow keys.
+function controlOwnsKey(target) {
+  return Boolean(
+    target?.closest?.(
+      "button, a[href], summary, [role='button'], [role='tab'], [role='switch'], " +
+        "[role='option'], [role='menuitem'], [tabindex]"
+    )
+  );
 }
 
 function seekBy(delta) {
@@ -384,29 +398,38 @@ function adjustVolume(delta) {
   actions.volume(Math.min(100, Math.max(0, current + delta)));
 }
 
+// Global playback shortcuts. They fire only when focus is not in a text field
+// and, for Space/arrows, not on a control that uses those keys itself; the
+// letter shortcuts (n/p/s/r) conflict with nothing, so they stay available.
 document.addEventListener("keydown", (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
-  if (isFormTarget(event.target)) return;
   // Let focused rows (library drill rows) handle Enter/Space themselves.
   if (event.defaultPrevented) return;
+  if (isTextEntry(event.target)) return;
+  const owns = controlOwnsKey(event.target);
   switch (event.key) {
     case " ":
+      if (owns) return;
       event.preventDefault();
       actions.playPause();
       break;
     case "ArrowLeft":
+      if (owns) return;
       event.preventDefault();
       seekBy(-10);
       break;
     case "ArrowRight":
+      if (owns) return;
       event.preventDefault();
       seekBy(10);
       break;
     case "ArrowUp":
+      if (owns) return;
       event.preventDefault();
       adjustVolume(5);
       break;
     case "ArrowDown":
+      if (owns) return;
       event.preventDefault();
       adjustVolume(-5);
       break;

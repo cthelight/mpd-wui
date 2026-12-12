@@ -194,16 +194,39 @@ function bindList(list, store, onDrill) {
     if (data.drill) onDrill(data);
   });
 
-  // Keyboard activation for focusable drill rows (Enter/Space). preventDefault
-  // also stops the app-level shortcut handler from firing for the same key.
+  // Keyboard activation for focusable drill rows (Enter/Space), plus arrow-key
+  // navigation between them. preventDefault also stops the app-level shortcut
+  // handler from firing for the same key.
   list.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" && event.key !== " ") return;
     const row = event.target.closest?.(".row");
-    if (!row || event.target !== row) return;
-    const data = store.rows[Number(row.dataset.index)];
-    if (!data) return;
-    event.preventDefault();
-    if (data.drill) onDrill(data);
+    if (event.key === "Enter" || event.key === " ") {
+      if (!row || event.target !== row) return;
+      const data = store.rows[Number(row.dataset.index)];
+      if (!data) return;
+      event.preventDefault();
+      if (data.drill) onDrill(data);
+      return;
+    }
+    if (
+      event.key === "ArrowDown" ||
+      event.key === "ArrowUp" ||
+      event.key === "Home" ||
+      event.key === "End"
+    ) {
+      // Navigate among the list's focusable (drill) rows; the global handler
+      // yields arrows to these rows, so this is what makes them reachable.
+      const rows = [...list.querySelectorAll('.row[role="button"]')];
+      if (!rows.length) return;
+      const current = rows.indexOf(row);
+      let next;
+      if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = rows.length - 1;
+      else if (event.key === "ArrowDown") next = Math.min(rows.length - 1, current + 1);
+      else next = Math.max(0, current - 1);
+      if (current < 0) next = 0;
+      event.preventDefault();
+      rows[next]?.focus();
+    }
   });
 }
 
