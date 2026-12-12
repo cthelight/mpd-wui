@@ -385,6 +385,16 @@ input[type="range"] {
 
 .row-meta { min-width: 0; display: grid; gap: 2px; }
 .row-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Track number prefix (album ordering); dim and right-aligned to a minimum
+   width so titles of adjacent rows start at roughly the same place. */
+.row-track {
+  color: var(--fg-dim);
+  display: inline-block;
+  min-width: 2ch;
+  margin-right: 8px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
 .row-artist {
   color: var(--fg-dim);
   font-size: 0.9em;
@@ -462,7 +472,7 @@ input[type="range"] {
   color: var(--fg-dim);
   font: inherit;
 }
-.crumb:hover { color: var(--fg); background: var(--bg-elev); }
+button.crumb:hover { color: var(--fg); background: var(--bg-elev); }
 .crumb.current { color: var(--fg); }
 .sep { color: var(--fg-dim); opacity: 0.6; }
 

@@ -13,6 +13,13 @@ function targetForValue(key, value) {
   return { path: value };
 }
 
+// MPD reports the track as "3" or "3/12"; the list column only wants the
+// disc-side number.
+function trackNumber(song) {
+  if (!song?.track) return "";
+  return String(song.track).split("/")[0].trim();
+}
+
 function songData(song) {
   const title = song.title || song.file.split("/").pop() || song.file || "Unknown track";
   const subtitle = [song.artist, song.album].filter(Boolean).join(" — ");
@@ -21,6 +28,7 @@ function songData(song) {
     target: { path: song.file },
     title,
     subtitle,
+    track: trackNumber(song),
     time: song.time,
     drill: false,
   };
@@ -53,6 +61,7 @@ function fileData(entry) {
     target: { path: entry.path },
     title,
     subtitle,
+    track: trackNumber(song),
     time: song?.time,
     drill: false,
   };
@@ -102,11 +111,12 @@ function rowHtml(data, index) {
   const iconName =
     data.icon ?? (data.kind === "dir" ? "folder" : data.kind === "value" ? "music" : "file");
   const focusable = data.drill ? ' tabindex="0" role="button"' : "";
+  const track = data.track ? `<span class="row-track">${escapeHtml(data.track)}</span>` : "";
   return `
     <li class="row ${data.kind}${data.drill ? " drill" : ""}" data-index="${index}"${focusable}>
       <span class="row-icon">${icon(iconName, 18)}</span>
       <div class="row-meta">
-        <span class="row-title" title="${escapeHtml(data.title)}">${escapeHtml(data.title)}</span>
+        <span class="row-title" title="${escapeHtml(data.title)}">${track}${escapeHtml(data.title)}</span>
         ${data.subtitle ? `<span class="row-artist" title="${escapeHtml(data.subtitle)}">${escapeHtml(data.subtitle)}</span>` : ""}
       </div>
       <span class="row-time">${data.time ? formatTime(data.time) : ""}</span>
@@ -248,11 +258,11 @@ export function mountLibrary(container, navigate, initialRoute) {
       </nav>
       <div class="library-body">
         <section class="lib-pane" data-pane="browse">
-          <div class="breadcrumb" data-browse-crumb></div>
+          <nav class="breadcrumb" aria-label="Breadcrumb" data-browse-crumb></nav>
           <div class="list" data-browse-list></div>
         </section>
         <section class="lib-pane" data-pane="collections" hidden>
-          <div class="breadcrumb" data-coll-crumb></div>
+          <nav class="breadcrumb" aria-label="Breadcrumb" data-coll-crumb></nav>
           <div class="list" data-coll-list></div>
         </section>
         <section class="lib-pane" data-pane="search" hidden>
@@ -326,12 +336,16 @@ export function mountLibrary(container, navigate, initialRoute) {
 
   function renderBrowseBreadcrumb(path) {
     browseCrumb.innerHTML = "";
-    const root = document.createElement("button");
-    root.className = "crumb" + (path ? "" : " current");
+    // The current place is not a link: render it as plain text carrying
+    // aria-current, so it is not a dead-end tab stop.
+    const atRoot = !path;
+    const root = document.createElement(atRoot ? "span" : "button");
+    root.className = "crumb" + (atRoot ? " current" : "");
+    if (atRoot) root.setAttribute("aria-current", "page");
     root.textContent = "Music";
-    root.addEventListener("click", () => navigateBrowse(""));
+    if (!atRoot) root.addEventListener("click", () => navigateBrowse(""));
     browseCrumb.append(root);
-    if (!path) return;
+    if (atRoot) return;
 
     const parts = path.split("/");
     let prefix = "";
@@ -343,8 +357,9 @@ export function mountLibrary(container, navigate, initialRoute) {
 
       prefix = prefix ? `${prefix}/${part}` : part;
       const isLast = index === parts.length - 1;
-      const crumb = document.createElement("button");
+      const crumb = document.createElement(isLast ? "span" : "button");
       crumb.className = "crumb" + (isLast ? " current" : "");
+      if (isLast) crumb.setAttribute("aria-current", "page");
       crumb.textContent = part;
       if (!isLast) crumb.addEventListener("click", () => navigateBrowse(prefix));
       browseCrumb.append(crumb);
@@ -358,7 +373,23 @@ export function mountLibrary(container, navigate, initialRoute) {
     try {
       const browse = await get("/browse", { path: browsePath || undefined });
       if (token !== browseToken) return;
-      const rows = [...browse.directories.map(dirData), ...browse.files.map(fileData)];
+      const rows = [];
+      // ".." first: the breadcrumb can go up too, but an explicit row at the
+      // top of the list is easier to find and reachable by arrow-key row
+      // navigation.
+      if (browsePath) {
+        const parent = browsePath.split("/").slice(0, -1).join("/");
+        rows.push({
+          kind: "dir",
+          icon: "up",
+          target: { path: parent },
+          title: "..",
+          subtitle: "",
+          drill: true,
+          path: parent,
+        });
+      }
+      rows.push(...browse.directories.map(dirData), ...browse.files.map(fileData));
       setRows(browseList, browseStore, rows);
     } catch (err) {
       if (token !== browseToken) return;
@@ -375,6 +406,7 @@ export function mountLibrary(container, navigate, initialRoute) {
     if (!collStack.length) {
       const label = document.createElement("span");
       label.className = "crumb current";
+      label.setAttribute("aria-current", "page");
       label.textContent = labelFor(activeMode);
       collCrumb.append(label);
       return;
@@ -387,18 +419,23 @@ export function mountLibrary(container, navigate, initialRoute) {
         sep.textContent = "/";
         collCrumb.append(sep);
       }
-      const crumb = document.createElement("button");
-      crumb.className = "crumb" + (index === collStack.length - 1 ? " current" : "");
+      // The last frame is the current place: plain text with aria-current,
+      // not a button that goes nowhere.
+      const isCurrent = index === collStack.length - 1;
+      const crumb = document.createElement(isCurrent ? "span" : "button");
+      crumb.className = "crumb" + (isCurrent ? " current" : "");
       crumb.textContent = frame.label;
-      crumb.addEventListener("click", () => {
-        const targetLength = index + 1;
-        if (targetLength === collStack.length) return;
-        navigate({
-          view: "library",
-          mode: collStack[0].key,
-          coll: collStack.slice(0, targetLength),
+      if (isCurrent) {
+        crumb.setAttribute("aria-current", "page");
+      } else {
+        crumb.addEventListener("click", () => {
+          navigate({
+            view: "library",
+            mode: collStack[0].key,
+            coll: collStack.slice(0, index + 1),
+          });
         });
-      });
+      }
       collCrumb.append(crumb);
     });
   }
@@ -600,6 +637,16 @@ export function mountLibrary(container, navigate, initialRoute) {
   });
 
   searchInput.addEventListener("input", onSearchInput);
+
+  // Escape exits the search: clear the query and step back to the tab that
+  // was showing (replacing the search's history entry, so the back button
+  // does not re-enter the search).
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    searchInput.value = "";
+    navigate(preSearchRoute(), true);
+  });
 
   // Toggling a kind re-runs the current search (debounced) without touching the
   // URL, so history is unaffected.
