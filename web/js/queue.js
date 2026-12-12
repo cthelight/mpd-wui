@@ -159,11 +159,14 @@ export function mountQueue(container, state) {
     } else if (action === "down") {
       act("move", { id, to: index + 1 });
     } else if (action === "play" || !action) {
-      // Play this song only: the queue is cleared and replaced with it.
-      // Prefer the stable playlist id: a positional index can be invalidated
-      // by a concurrent queue change before this request reaches MPD.
+      // Play this song. A plain click/press plays it but keeps the rest of the
+      // queue (the expected default); Shift-click is the explicit "play only
+      // this" affordance that replaces the queue with it. Prefer the stable
+      // playlist id: a positional index can be invalidated by a concurrent
+      // queue change before this request reaches MPD.
       const rawId = row.dataset.id;
-      const body = rawId !== "" ? { id: Number(rawId), clear: true } : { position: index, clear: true };
+      const clear = event.shiftKey;
+      const body = rawId !== "" ? { id: Number(rawId), clear } : { position: index, clear };
       post("/play", body).catch((err) => toast(err?.message || String(err)));
     }
   });
