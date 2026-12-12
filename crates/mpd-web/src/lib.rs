@@ -57,9 +57,12 @@ static ASSET_BYTES: LazyLock<Mutex<HashMap<String, Bytes>>> =
 
 fn serve(file: rust_embed::EmbeddedFile, path: &str, title: &str) -> Response {
     let data = asset_bytes(&file, path);
-    // Only the shell is templated; other assets are served verbatim.
+    // The shell and the web app manifest carry the title placeholder; other
+    // assets are served verbatim.
     let data = if path == "index.html" {
         apply_title(&data, title).into()
+    } else if path == MANIFEST_PATH {
+        apply_manifest_title(&data, title).into()
     } else {
         data
     };
@@ -74,10 +77,37 @@ fn serve(file: rust_embed::EmbeddedFile, path: &str, title: &str) -> Response {
 /// The token the shell uses where the display name belongs.
 const TITLE_PLACEHOLDER: &str = "__MPD_WUI_TITLE__";
 
+/// Path of the web app manifest, whose `name` carries the same placeholder.
+const MANIFEST_PATH: &str = "manifest.webmanifest";
+
 /// Replace every `TITLE_PLACEHOLDER` in the shell with the configured title.
 fn apply_title(html: &Bytes, title: &str) -> String {
     let text = std::str::from_utf8(html).unwrap_or("");
     text.replace(TITLE_PLACEHOLDER, &html_escape(title))
+}
+
+/// Replace the placeholder in the manifest. The manifest is JSON, so the
+/// title is escaped for a JSON string rather than for HTML.
+fn apply_manifest_title(manifest: &Bytes, title: &str) -> String {
+    let text = std::str::from_utf8(manifest).unwrap_or("");
+    text.replace(TITLE_PLACEHOLDER, &json_escape(title))
+}
+
+/// Escape the characters that are meaningful inside a JSON string value.
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Escape the characters that are meaningful in HTML text or a double-quoted
@@ -119,9 +149,9 @@ fn asset_bytes(file: &rust_embed::EmbeddedFile, path: &str) -> Bytes {
     }
 }
 
-/// The shell is revalidated on every load; assets are cached briefly.
+/// The shell and the manifest are revalidated on every load; assets are cached briefly.
 fn cache_for(path: &str) -> &'static str {
-    if path == "index.html" {
+    if path == "index.html" || path == MANIFEST_PATH {
         "no-cache"
     } else {
         "public, max-age=600"
@@ -134,6 +164,8 @@ fn mime_for(path: &str) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("json" | "map") => "application/json; charset=utf-8",
+        // Browsers reject a manifest served with any other MIME type.
+        Some("webmanifest") => "application/manifest+json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -156,6 +188,7 @@ mod tests {
         let files: Vec<String> = Asset::iter().map(|p| p.into_owned()).collect();
         for expected in [
             "index.html",
+            "manifest.webmanifest",
             "css/styles.css",
             "js/app.js",
             "js/api.js",
@@ -173,6 +206,10 @@ mod tests {
         assert_eq!(mime_for("index.html"), "text/html; charset=utf-8");
         assert_eq!(mime_for("css/styles.css"), "text/css; charset=utf-8");
         assert_eq!(mime_for("js/app.js"), "text/javascript; charset=utf-8");
+        assert_eq!(
+            mime_for("manifest.webmanifest"),
+            "application/manifest+json"
+        );
         assert_eq!(mime_for("img/cover.svg"), "image/svg+xml");
         assert_eq!(mime_for("img/cover.webp"), "image/webp");
         assert_eq!(mime_for("noext"), "application/octet-stream");
@@ -181,6 +218,7 @@ mod tests {
     #[test]
     fn cache_for_is_stricter_for_shell() {
         assert_eq!(cache_for("index.html"), "no-cache");
+        assert_eq!(cache_for("manifest.webmanifest"), "no-cache");
         assert_eq!(cache_for("css/styles.css"), "public, max-age=600");
     }
 
@@ -196,6 +234,15 @@ mod tests {
         assert_eq!(
             apply_title(&html, "MPD: host"),
             "<title>MPD: host</title>xMPD: host"
+        );
+    }
+
+    #[test]
+    fn apply_manifest_title_json_escapes() {
+        let manifest = Bytes::from(r#"{"name":"__MPD_WUI_TITLE__"}"#);
+        assert_eq!(
+            apply_manifest_title(&manifest, "MPD: \"main\" & co"),
+            r#"{"name":"MPD: \"main\" & co"}"#
         );
     }
 }
