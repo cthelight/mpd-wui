@@ -310,7 +310,7 @@ export function mountSettings(container) {
     setPending(1);
     try {
       await post(path, {});
-      toast(success);
+      toast(success, { type: "success" });
     } catch (err) {
       toast(err?.message || String(err));
     } finally {
@@ -337,7 +337,9 @@ export function mountSettings(container) {
     try {
       await post("/outputs", { id, enabled });
       if (output) output.enabled = enabled;
-      toast(`${enabled ? "Enabled" : "Disabled"} output "${output?.name || id}"`);
+      toast(`${enabled ? "Enabled" : "Disabled"} output "${output?.name || id}"`, {
+        type: "success",
+      });
       renderOutputs();
     } catch (err) {
       toast(err?.message || String(err));
@@ -356,7 +358,7 @@ export function mountSettings(container) {
     button.disabled = true;
     try {
       await post("/partitions", { name });
-      toast(`Switched to partition "${name}"`);
+      toast(`Switched to partition "${name}"`, { type: "success" });
       loadedPartition = null;
       systemLoaded = false;
       refresh();

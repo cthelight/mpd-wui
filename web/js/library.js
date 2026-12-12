@@ -162,7 +162,7 @@ function setMessage(list, store, message, className = "empty") {
 
 async function queueTarget(target, play, button, position = "end") {
   if (!target) {
-    toast("Nothing to queue");
+    toast("Nothing to queue", { type: "info" });
     return;
   }
   const original = button.innerHTML;

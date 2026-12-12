@@ -1,4 +1,4 @@
-// Shared UI helpers: HTML escaping and transient error toasts.
+// Shared UI helpers: HTML escaping and transient toasts.
 let toastRoot;
 
 function ensureRoot() {
@@ -11,19 +11,27 @@ function ensureRoot() {
   return toastRoot;
 }
 
-export function toast(message, timeout = 4000) {
+function dismiss(el) {
+  clearTimeout(el._timer);
+  el.classList.remove("show");
+  el.addEventListener("transitionend", () => el.remove(), { once: true });
+  // Fallback in case transitionend never fires (tab hidden, reduced motion).
+  setTimeout(() => el.remove(), 500);
+}
+
+// `type` picks the visual style: "error" (default, red), "success" (green) or
+// "info" (accent). Errors linger a little longer so they are not missed.
+export function toast(message, { type = "error", timeout } = {}) {
   const root = ensureRoot();
   const el = document.createElement("div");
-  el.className = "toast";
+  el.className = `toast ${type}`;
   el.textContent = message;
+  el.title = "Dismiss";
+  // Clicking a toast dismisses it early.
+  el.addEventListener("click", () => dismiss(el));
   root.appendChild(el);
   requestAnimationFrame(() => el.classList.add("show"));
-  setTimeout(() => {
-    el.classList.remove("show");
-    el.addEventListener("transitionend", () => el.remove(), { once: true });
-    // Fallback in case transitionend never fires (tab hidden, reduced motion).
-    setTimeout(() => el.remove(), 500);
-  }, timeout);
+  el._timer = setTimeout(() => dismiss(el), timeout ?? (type === "error" ? 6000 : 3500));
 }
 
 export function escapeHtml(value) {
