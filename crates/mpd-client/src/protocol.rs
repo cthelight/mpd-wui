@@ -501,6 +501,31 @@ pub fn build_search_filters(pairs: &[(&str, &str)], op: &str) -> String {
     }
 }
 
+/// Build the `list` command line for a tag, optionally scoped by
+/// artist/album-artist.
+///
+/// The scopes ride as a filter expression, not as positional arguments: real
+/// MPD reads `list album "X"` as `Artist == "X"` (a < 0.12.0 compatibility
+/// quirk) and rejects two positional arguments outright, so the positional
+/// form cannot express an AlbumArtist scope at all — it would silently list
+/// the wrong set. The expression form is the documented syntax and is
+/// supported by every MPD version this project targets.
+pub fn list_command(tag: &str, artist: Option<&str>, albumartist: Option<&str>) -> String {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if let Some(a) = artist.filter(|a| !a.is_empty()) {
+        pairs.push(("Artist", a));
+    }
+    if let Some(aa) = albumartist.filter(|a| !a.is_empty()) {
+        pairs.push(("AlbumArtist", aa));
+    }
+    let mut cmd = format!("list {tag}");
+    if !pairs.is_empty() {
+        cmd.push(' ');
+        cmd.push_str(&quote_arg(&build_search_filters(&pairs, "==")));
+    }
+    cmd
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -771,6 +796,41 @@ mod tests {
         assert_eq!(
             build_search_filters(&[("Artist", ""), ("Album", "")], "=="),
             ""
+        );
+    }
+
+    #[test]
+    fn list_command_unscoped_and_empty_scopes() {
+        assert_eq!(list_command("album", None, None), "list album");
+        assert_eq!(list_command("album", Some(""), Some("")), "list album");
+    }
+
+    #[test]
+    fn list_command_scopes_ride_as_filter_expressions() {
+        // The legacy positional form (`list album "X"`) reads as Artist == "X"
+        // on real MPD and cannot express an AlbumArtist scope, so scopes must
+        // go through the filter expression syntax.
+        assert_eq!(
+            list_command("album", Some("Beatles"), None),
+            "list album \"(Artist == 'Beatles')\""
+        );
+        assert_eq!(
+            list_command("album", None, Some("Beatles")),
+            "list album \"(AlbumArtist == 'Beatles')\""
+        );
+        assert_eq!(
+            list_command("album", Some("A"), Some("B")),
+            "list album \"((Artist == 'A') AND (AlbumArtist == 'B'))\""
+        );
+    }
+
+    #[test]
+    fn list_command_escapes_scope_values() {
+        // Filter escaping happens first (inside the single quotes), then the
+        // whole expression is protocol-quoted: the backslash doubles again.
+        assert_eq!(
+            list_command("album", Some("it's"), None),
+            "list album \"(Artist == 'it\\\\'s')\""
         );
     }
 

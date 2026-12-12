@@ -9,9 +9,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot, watch};
 
 use crate::protocol::{
-    Response, build_search_filters, parse_art, parse_currentsong, parse_list, parse_lsinfo,
-    parse_outputs, parse_partitions, parse_song_list, parse_stats, parse_status, parse_text,
-    quote_arg, sniff_mime,
+    Response, build_search_filters, list_command, parse_art, parse_currentsong, parse_list,
+    parse_lsinfo, parse_outputs, parse_partitions, parse_song_list, parse_stats, parse_status,
+    parse_text, quote_arg, sniff_mime,
 };
 use crate::types::{AudioOutput, Browse, Capabilities, DbStats, MpdEvent, Snapshot, Song, Status};
 
@@ -239,15 +239,18 @@ impl MpdClient {
         Ok(parse_lsinfo(&self.cmd(&cmd).await?))
     }
 
-    /// `list type [artist] [albumartist]` → values for `type`.
+    /// `list type [filter]` → values for `type`, optionally scoped by
+    /// artist/album-artist. The scopes ride as a filter expression rather than
+    /// the legacy positional arguments — see [`list_command`] for why.
     pub async fn list(
         &self,
         tag: &str,
         artist: Option<&str>,
         albumartist: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
-        // `tag` lands unquoted in command position; the values are quoted,
-        // but none of them may carry a protocol-breaking newline.
+        // `tag` lands unquoted in command position; the scope values are
+        // quoted inside the filter, but none of them may carry a
+        // protocol-breaking newline.
         ensure_protocol_safe(tag)?;
         if let Some(a) = artist {
             ensure_protocol_safe(a)?;
@@ -255,14 +258,7 @@ impl MpdClient {
         if let Some(aa) = albumartist {
             ensure_protocol_safe(aa)?;
         }
-        let mut cmd = format!("list {tag}");
-        if let Some(a) = artist.filter(|a| !a.is_empty()) {
-            cmd.push_str(&format!(" {}", quote_arg(a)));
-        }
-        if let Some(aa) = albumartist.filter(|a| !a.is_empty()) {
-            cmd.push_str(&format!(" {}", quote_arg(aa)));
-        }
-        let resp = self.cmd(&cmd).await?;
+        let resp = self.cmd(&list_command(tag, artist, albumartist)).await?;
         Ok(parse_list(&resp, tag))
     }
 
