@@ -335,11 +335,15 @@ export function mountNowPlaying(container, actions, navigate) {
   container.querySelector("[data-album]")?.addEventListener("click", () => {
     const song = container._song;
     if (!song?.album || !navigate) return;
-    const albumartist = song.albumartist || song.artist;
-    const coll = albumartist
+    // Only the AlbumArtist tag keys into the album-artist collection: its
+    // album list is filtered by AlbumArtist, so drilling there with an
+    // Artist value would land on an empty page. Without the tag, use the
+    // unscoped album view instead — the same rule search-hit drilling
+    // follows in library.js.
+    const coll = song.albumartist
       ? [
           { key: "albumartist", label: labelFor("albumartist") },
-          { key: "albumartist", value: albumartist, label: albumartist },
+          { key: "albumartist", value: song.albumartist, label: song.albumartist },
           { key: "album", value: song.album, label: song.album },
         ]
       : [{ key: "album", label: labelFor("album") }, { key: "album", value: song.album, label: song.album }];
