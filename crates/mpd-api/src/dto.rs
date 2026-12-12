@@ -36,25 +36,30 @@ pub struct OptionsReq {
 
 /// A queue add target. The frontend sends exactly one key per object:
 /// `{"path": ...}` for files/folders, or a collection tag such as
-/// `{"artist": ...}`, `{"album": ...}`, etc. An album target may carry an
-/// additional `albumartist` key to scope it to one artist's album.
+/// `{"artist": ...}`, `{"album": ...}`, etc. An album target may carry
+/// additional `artist`/`albumartist` keys to scope it to one artist's album.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum QueueTarget {
     Path {
         path: String,
     },
-    Artist {
-        artist: String,
-    },
-    /// Declared ahead of `AlbumArtist` on purpose: untagged deserialization
-    /// ignores unknown fields, so a `{"album": ..., "albumartist": ...}`
-    /// object would otherwise match the album-artist-only variant too.
+    /// Declared ahead of the single-tag variants on purpose: untagged
+    /// deserialization ignores unknown fields, so a
+    /// `{"album": ..., "artist": ...}` object would otherwise match the
+    /// artist-only (or album-artist-only) variant first and silently widen
+    /// to the whole artist.
     Album {
         album: String,
+        /// Optional scope: only songs whose Artist also matches.
+        #[serde(default)]
+        artist: Option<String>,
         /// Optional scope: only songs whose AlbumArtist also matches.
         #[serde(default)]
         albumartist: Option<String>,
+    },
+    Artist {
+        artist: String,
     },
     AlbumArtist {
         albumartist: String,
@@ -145,6 +150,7 @@ mod tests {
             (r#"{"artist": "A"}"#, "Artist"),
             (r#"{"album": "X"}"#, "Album"),
             (r#"{"album": "X", "albumartist": "Y"}"#, "Album"),
+            (r#"{"album": "X", "artist": "Y"}"#, "Album"),
             (r#"{"albumartist": "Y"}"#, "AlbumArtist"),
             (r#"{"genre": "G"}"#, "Genre"),
             (r#"{"date": "2024"}"#, "Date"),
@@ -169,21 +175,48 @@ mod tests {
     #[test]
     fn queue_target_album_scope() {
         // Untagged enums ignore unknown fields, so variant declaration order
-        // decides: an album+album-artist object must land on Album (scoped),
-        // not on the album-artist-only variant.
+        // decides: an album+scope object must land on Album (scoped), not on
+        // the single-tag variants — which would silently widen to the whole
+        // artist.
         let scoped: QueueTarget =
             serde_json::from_str(r#"{"album": "X", "albumartist": "Y"}"#).expect("parses");
         match scoped {
-            QueueTarget::Album { album, albumartist } => {
+            QueueTarget::Album {
+                album,
+                artist,
+                albumartist,
+            } => {
                 assert_eq!(album, "X");
+                assert_eq!(artist, None);
                 assert_eq!(albumartist.as_deref(), Some("Y"));
             }
             other => panic!("expected scoped Album, got {other:?}"),
         }
+        let scoped_artist: QueueTarget =
+            serde_json::from_str(r#"{"album": "X", "artist": "Y"}"#).expect("parses");
+        match scoped_artist {
+            QueueTarget::Album {
+                album,
+                artist,
+                albumartist,
+            } => {
+                assert_eq!(album, "X");
+                assert_eq!(artist.as_deref(), Some("Y"));
+                assert_eq!(albumartist, None);
+            }
+            other => panic!("expected artist-scoped Album, got {other:?}"),
+        }
         // Album-only still parses with no scope.
         let plain: QueueTarget = serde_json::from_str(r#"{"album": "X"}"#).expect("parses");
         match plain {
-            QueueTarget::Album { albumartist, .. } => assert_eq!(albumartist, None),
+            QueueTarget::Album {
+                artist,
+                albumartist,
+                ..
+            } => {
+                assert_eq!(artist, None);
+                assert_eq!(albumartist, None);
+            }
             other => panic!("expected Album, got {other:?}"),
         }
     }

@@ -166,8 +166,16 @@ async fn validate_target(client: &MpdClient, target: &QueueTarget) -> Result<(),
             }
         },
         QueueTarget::Artist { artist } => count_pairs(client, &[("Artist", artist.as_str())]).await,
-        QueueTarget::Album { album, albumartist } => {
-            count_pairs(client, &album_pairs(album, albumartist.as_deref())).await
+        QueueTarget::Album {
+            album,
+            artist,
+            albumartist,
+        } => {
+            count_pairs(
+                client,
+                &album_pairs(album, artist.as_deref(), albumartist.as_deref()),
+            )
+            .await
         }
         QueueTarget::AlbumArtist { albumartist } => {
             count_pairs(client, &[("AlbumArtist", albumartist.as_str())]).await
@@ -177,12 +185,18 @@ async fn validate_target(client: &MpdClient, target: &QueueTarget) -> Result<(),
     }
 }
 
-/// The MPD filter pairs for an album target: the album itself plus the
-/// optional album-artist scope (an empty scope contributes no clause).
-fn album_pairs<'a>(album: &'a str, albumartist: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+/// The MPD filter pairs for an album target: the album itself plus any
+/// optional artist/album-artist scopes (empty scopes contribute no clause).
+fn album_pairs<'a>(
+    album: &'a str,
+    artist: Option<&'a str>,
+    albumartist: Option<&'a str>,
+) -> Vec<(&'a str, &'a str)> {
     let mut pairs = vec![("Album", album)];
-    if let Some(aa) = albumartist.filter(|aa| !aa.is_empty()) {
-        pairs.push(("AlbumArtist", aa));
+    for (tag, value) in [("Artist", artist), ("AlbumArtist", albumartist)] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            pairs.push((tag, value));
+        }
     }
     pairs
 }
@@ -239,9 +253,16 @@ async fn add_target(client: &MpdClient, target: &QueueTarget) -> Result<(), ApiE
                 .searchadd(&[("Artist", artist.as_str())], "==")
                 .await?
         }
-        QueueTarget::Album { album, albumartist } => {
+        QueueTarget::Album {
+            album,
+            artist,
+            albumartist,
+        } => {
             client
-                .searchadd(&album_pairs(album, albumartist.as_deref()), "==")
+                .searchadd(
+                    &album_pairs(album, artist.as_deref(), albumartist.as_deref()),
+                    "==",
+                )
                 .await?
         }
         QueueTarget::AlbumArtist { albumartist } => {
