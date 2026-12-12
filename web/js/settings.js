@@ -306,7 +306,7 @@ export function mountSettings(container) {
 
   function progress() {}
 
-  async function run(button, path, success) {
+  async function run(path, success) {
     setPending(1);
     try {
       await post(path, {});
@@ -319,14 +319,12 @@ export function mountSettings(container) {
   }
 
   buttons.update.addEventListener("click", () =>
-    run(buttons.update, "/database/update", "Database update started")
+    run("/database/update", "Database update started")
   );
   buttons.rescan.addEventListener("click", () =>
-    run(buttons.rescan, "/database/rescan", "Database rescan started")
+    run("/database/rescan", "Database rescan started")
   );
-  buttons.clearCache.addEventListener("click", () =>
-    run(buttons.clearCache, "/cache/clear", "Cache cleared")
-  );
+  buttons.clearCache.addEventListener("click", () => run("/cache/clear", "Cache cleared"));
 
   // Output toggles: delegate to the (re-rendered) list container.
   outputsEl.addEventListener("change", async (event) => {

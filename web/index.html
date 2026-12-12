@@ -14,10 +14,10 @@
       <span class="wordmark"><img class="wordmark-icon" src="/img/icon.svg" alt="" width="20" height="20" /><span class="wordmark-text">__MPD_WUI_TITLE__</span></span>
       <span id="conn" class="conn"></span>
       <nav class="tabs" role="tablist" aria-label="Views">
-        <button class="tab" data-view="nowplaying" role="tab" aria-selected="true">Now Playing</button>
-        <button class="tab" data-view="queue" role="tab" aria-selected="false">Queue</button>
-        <button class="tab" data-view="library" role="tab" aria-selected="false">Library</button>
-        <button class="tab" data-view="settings" role="tab" aria-selected="false">Settings</button>
+        <button class="tab" id="tab-nowplaying" data-view="nowplaying" role="tab" aria-selected="true" aria-controls="panel-nowplaying" tabindex="0">Now Playing</button>
+        <button class="tab" id="tab-queue" data-view="queue" role="tab" aria-selected="false" aria-controls="panel-queue" tabindex="-1">Queue</button>
+        <button class="tab" id="tab-library" data-view="library" role="tab" aria-selected="false" aria-controls="panel-library" tabindex="-1">Library</button>
+        <button class="tab" id="tab-settings" data-view="settings" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1">Settings</button>
       </nav>
     </header>
     <div id="conn-banner" class="conn-banner" hidden>

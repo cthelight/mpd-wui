@@ -15,6 +15,21 @@ use crate::protocol::{
 };
 use crate::types::{AudioOutput, Browse, Capabilities, DbStats, MpdEvent, Snapshot, Song, Status};
 
+/// Upper bound for the accumulated bytes of one album-art fetch. Real
+/// embedded cover art is far below this; the cap exists so a buggy or hostile
+/// server cannot exhaust memory through the art path.
+const ART_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// TCP connect deadline for the ephemeral art connection: establishing a
+/// connection should be fast, while the (longer) command timeout covers the
+/// I/O that follows.
+const ART_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `binary:` payload cap for the command connection. No command returns
+/// binary data on it (album art uses the ephemeral connection), so anything
+/// at or beyond this size is a malformed or hostile response.
+const COMMAND_MAX_BINARY: usize = 1024 * 1024;
+
 /// Connection settings for an MPD server.
 #[derive(Debug, Clone)]
 pub struct MpdConfig {
@@ -51,6 +66,41 @@ struct Request {
     /// A trailing newline is appended by the sender.
     cmd: String,
     reply: oneshot::Sender<Result<String, String>>,
+}
+
+/// A user-supplied value that cannot be represented on the protocol wire.
+///
+/// Callers distinguish this from a server failure: it is a *client* error
+/// (the value should never have been sent), which `mpd-api` maps to HTTP 400
+/// instead of 502.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidArgument {
+    pub message: String,
+}
+
+impl std::fmt::Display for InvalidArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InvalidArgument {}
+
+/// Reject values that would corrupt the line-based MPD protocol.
+///
+/// [`quote_arg`] escapes `\\` and `\"` — the only escapes the protocol
+/// defines — but a raw `\n` or `\r` inside an argument terminates the command
+/// line and injects a second one. Newlines are legal in Linux filenames (and
+/// can arrive in any query parameter), so every user-supplied string is
+/// checked here, at the chokepoint where protocol lines are built, instead of
+/// being silently mangled onto the wire.
+fn ensure_protocol_safe(value: &str) -> anyhow::Result<()> {
+    if value.contains(['\n', '\r']) {
+        return Err(anyhow::Error::new(InvalidArgument {
+            message: "value contains a newline, which the MPD protocol cannot represent".into(),
+        }));
+    }
+    Ok(())
 }
 
 /// Handle to a running MPD client. Cheap to clone the pieces out of; the
@@ -141,7 +191,10 @@ impl MpdClient {
     /// updating, [`Self::status`] reports `updating == true`.
     pub async fn update(&self, path: Option<&str>) -> anyhow::Result<u32> {
         let cmd = match path {
-            Some(p) => format!("update {}", quote_arg(p)),
+            Some(p) => {
+                ensure_protocol_safe(p)?;
+                format!("update {}", quote_arg(p))
+            }
             None => "update".to_string(),
         };
         let resp = self.cmd(&cmd).await?;
@@ -156,7 +209,10 @@ impl MpdClient {
     /// Returns the `scanning_db` id reported by the server.
     pub async fn rescan(&self, path: Option<&str>) -> anyhow::Result<u32> {
         let cmd = match path {
-            Some(p) => format!("rescan {}", quote_arg(p)),
+            Some(p) => {
+                ensure_protocol_safe(p)?;
+                format!("rescan {}", quote_arg(p))
+            }
             None => "rescan".to_string(),
         };
         let resp = self.cmd(&cmd).await?;
@@ -178,6 +234,7 @@ impl MpdClient {
     }
 
     pub async fn lsinfo(&self, path: &str) -> anyhow::Result<Browse> {
+        ensure_protocol_safe(path)?;
         let cmd = format!("lsinfo {}", quote_arg(path));
         Ok(parse_lsinfo(&self.cmd(&cmd).await?))
     }
@@ -189,6 +246,15 @@ impl MpdClient {
         artist: Option<&str>,
         albumartist: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
+        // `tag` lands unquoted in command position; the values are quoted,
+        // but none of them may carry a protocol-breaking newline.
+        ensure_protocol_safe(tag)?;
+        if let Some(a) = artist {
+            ensure_protocol_safe(a)?;
+        }
+        if let Some(aa) = albumartist {
+            ensure_protocol_safe(aa)?;
+        }
         let mut cmd = format!("list {tag}");
         if let Some(a) = artist.filter(|a| !a.is_empty()) {
             cmd.push_str(&format!(" {}", quote_arg(a)));
@@ -213,6 +279,10 @@ impl MpdClient {
     }
 
     pub async fn count(&self, pairs: &[(&str, &str)], op: &str) -> anyhow::Result<(u32, u32)> {
+        for (tag, value) in pairs {
+            ensure_protocol_safe(tag)?;
+            ensure_protocol_safe(value)?;
+        }
         let filters = build_search_filters(pairs, op);
         if filters.is_empty() {
             return Ok((0, 0));
@@ -269,6 +339,7 @@ impl MpdClient {
     /// view (queue, player, outputs) to the named partition and errors when
     /// the partition does not exist.
     pub async fn set_partition(&self, name: &str) -> anyhow::Result<()> {
+        ensure_protocol_safe(name)?;
         self.cmd(&format!("partition {}", quote_arg(name)))
             .await
             .map(|_| ())
@@ -312,6 +383,15 @@ impl MpdClient {
     }
 
     pub async fn seek(&self, time: f32) -> anyhow::Result<()> {
+        // `inf`/`NaN` would format onto the command line and be rejected by
+        // MPD as a generic error; a request carrying them is a client error.
+        // Negative values stay legal: the protocol defines them as a seek
+        // relative to the current position (`seekcur -5`).
+        if !time.is_finite() {
+            return Err(anyhow::Error::new(InvalidArgument {
+                message: "seek time must be a finite number".into(),
+            }));
+        }
         self.cmd(&format!("seekcur {time}")).await.map(|_| ())
     }
 
@@ -347,12 +427,17 @@ impl MpdClient {
     // -- queue --------------------------------------------------------------
 
     pub async fn add(&self, file: &str) -> anyhow::Result<()> {
+        ensure_protocol_safe(file)?;
         self.cmd(&format!("add {}", quote_arg(file)))
             .await
             .map(|_| ())
     }
 
     pub async fn searchadd(&self, pairs: &[(&str, &str)], op: &str) -> anyhow::Result<()> {
+        for (tag, value) in pairs {
+            ensure_protocol_safe(tag)?;
+            ensure_protocol_safe(value)?;
+        }
         let filters = build_search_filters(pairs, op);
         if filters.is_empty() {
             return Ok(());
@@ -411,6 +496,9 @@ impl MpdClient {
     /// Fetch album art for a song: embedded picture (`readpicture`) first, then
     /// folder cover (`albumart`). Returns `(bytes, mime)` or None if absent.
     pub async fn read_picture(&self, uri: &str) -> Option<(Vec<u8>, String)> {
+        // The HTTP route rejects newline-bearing uris earlier (with a 400);
+        // this guard keeps every other caller from putting one on the wire.
+        ensure_protocol_safe(uri).ok()?;
         if let Some(a) = self.read_art("readpicture", uri).await {
             return Some(a);
         }
@@ -418,25 +506,30 @@ impl MpdClient {
     }
 
     async fn read_art(&self, kind: &str, uri: &str) -> Option<(Vec<u8>, String)> {
-        let stream = TcpStream::connect((self.config.host.as_str(), self.config.port))
-            .await
-            .ok()?;
+        // Every step on this ephemeral connection is bounded: a server that
+        // accepts and then stalls must not wedge the caller (an HTTP request
+        // handler) forever, and a server that streams unbounded data must not
+        // exhaust memory. Any timeout, I/O error or oversize refusal collapses
+        // into `None` — the same verdict as "no art".
+        let stream = tokio::time::timeout(
+            ART_CONNECT_TIMEOUT,
+            TcpStream::connect((self.config.host.as_str(), self.config.port)),
+        )
+        .await
+        .ok()?
+        .ok()?;
         let _ = stream.set_nodelay(true);
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
 
         let mut greeting = String::new();
-        reader.read_line(&mut greeting).await.ok()?;
+        within(self.config.command_timeout, reader.read_line(&mut greeting)).await?;
         if let Some(pw) = &self.config.password {
             let line = format!("password {}\n", quote_arg(pw));
-            if w.write_all(line.as_bytes()).await.is_err() {
-                return None;
-            }
-            if w.flush().await.is_err() {
-                return None;
-            }
+            within(self.config.command_timeout, w.write_all(line.as_bytes())).await?;
+            within(self.config.command_timeout, w.flush()).await?;
             let mut resp = String::new();
-            reader.read_line(&mut resp).await.ok()?;
+            within(self.config.command_timeout, reader.read_line(&mut resp)).await?;
             if !resp.trim().starts_with("OK") {
                 return None;
             }
@@ -447,30 +540,32 @@ impl MpdClient {
         let mut declared: Option<String> = None;
         loop {
             let cmd = format!("{kind} {} {offset}", quote_arg(uri));
-            if w.write_all(cmd.as_bytes()).await.is_err() {
-                return None;
-            }
-            if w.write_all(b"\n").await.is_err() {
-                return None;
-            }
-            if w.flush().await.is_err() {
-                return None;
-            }
-            let raw = match read_response(&mut reader).await {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-            let art = match parse_art(&raw) {
-                Some(a) => a,
-                None => return None,
-            };
+            within(self.config.command_timeout, w.write_all(cmd.as_bytes())).await?;
+            within(self.config.command_timeout, w.write_all(b"\n")).await?;
+            within(self.config.command_timeout, w.flush()).await?;
+            // A single chunk may not push the total past the cap.
+            let remaining = ART_MAX_BYTES.saturating_sub(data.len());
+            let raw = within(
+                self.config.command_timeout,
+                read_response(&mut reader, remaining),
+            )
+            .await?;
+            let art = parse_art(&raw)?;
             if art.data.is_empty() {
+                return None;
+            }
+            // Refuse a transfer whose declared total exceeds the cap before
+            // accumulating it.
+            if art.total as usize > ART_MAX_BYTES {
                 return None;
             }
             if declared.is_none() {
                 declared = art.mime;
             }
             data.extend_from_slice(&art.data);
+            if data.len() > ART_MAX_BYTES {
+                return None;
+            }
             offset += art.data.len() as u32;
             if art.total == 0 || data.len() as u32 >= art.total {
                 break;
@@ -703,15 +798,19 @@ async fn run_command_session(
 
 /// Fetch a fresh status+song snapshot over a fresh command channel (used by the
 /// idle loop and at (re)connect). `snap` is only used to keep the borrow simple.
-async fn fetch_snapshot(cmd_tx: &mpsc::Sender<Request>) -> Option<Snapshot> {
-    let status_raw = send_cmd(cmd_tx, "status").await.ok()?;
+async fn fetch_snapshot(cmd_tx: &mpsc::Sender<Request>, timeout: Duration) -> Option<Snapshot> {
+    let status_raw = send_cmd(cmd_tx, "status", timeout).await.ok()?;
     let status = parse_status(&parse_text(&status_raw));
-    let song_raw = send_cmd(cmd_tx, "currentsong").await.ok()?;
+    let song_raw = send_cmd(cmd_tx, "currentsong", timeout).await.ok()?;
     let song = parse_currentsong(&parse_text(&song_raw));
     Some(Snapshot { status, song })
 }
 
-async fn send_cmd(cmd_tx: &mpsc::Sender<Request>, cmd: &str) -> Result<String, String> {
+async fn send_cmd(
+    cmd_tx: &mpsc::Sender<Request>,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let (tx, rx) = oneshot::channel();
     cmd_tx
         .send(Request {
@@ -720,7 +819,14 @@ async fn send_cmd(cmd_tx: &mpsc::Sender<Request>, cmd: &str) -> Result<String, S
         })
         .await
         .map_err(|e| e.to_string())?;
-    rx.await.map_err(|e| e.to_string())?
+    // Bound the wait explicitly: a wedged command connection is eventually
+    // torn down by its keepalive, but an explicit deadline keeps snapshot
+    // fetches — and with them the idle loop's change handling — from stalling
+    // indefinitely on a hung server.
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(reply) => reply.map_err(|e| e.to_string())?,
+        Err(_) => Err(format!("mpd command timed out after {timeout:?}")),
+    }
 }
 
 async fn send_one<R, W>(reader: &mut R, writer: &mut W, cmd: &str) -> Result<String, String>
@@ -734,13 +840,33 @@ where
         .map_err(|e| e.to_string())?;
     writer.write_all(b"\n").await.map_err(|e| e.to_string())?;
     writer.flush().await.map_err(|e| e.to_string())?;
-    let raw = read_response(reader).await.map_err(|e| e.to_string())?;
+    let raw = read_response(reader, COMMAND_MAX_BINARY)
+        .await
+        .map_err(|e| e.to_string())?;
     String::from_utf8(raw).map_err(|e| e.to_string())
+}
+
+/// Run an I/O operation under a deadline, collapsing both timeouts and I/O
+/// errors into `None`. Used by the album-art path, where every failure has
+/// the same verdict: "no art".
+async fn within<T>(
+    dur: Duration,
+    op: impl std::future::Future<Output = std::io::Result<T>>,
+) -> Option<T> {
+    tokio::time::timeout(dur, op).await.ok()?.ok()
 }
 
 /// Read a full response (text, or text + inline binary) up to and including
 /// `OK`/`ACK`. Returns the raw bytes.
-async fn read_response<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+///
+/// `max_binary` bounds the `binary:` payload a single response may declare:
+/// the length line is server-controlled, so without a cap a malformed or
+/// hostile server could make the client allocate an arbitrary amount of
+/// memory from one line.
+async fn read_response<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_binary: usize,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut line = String::new();
     loop {
@@ -758,7 +884,15 @@ async fn read_response<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::R
             return Ok(buf);
         }
         if let Some(rest) = trimmed.strip_prefix("binary:") {
-            let n: usize = rest.trim().parse().unwrap_or(0);
+            // Unparseable lengths are treated as maximal, so they are
+            // rejected by the cap below rather than silently read as empty.
+            let n: usize = rest.trim().parse().unwrap_or(usize::MAX);
+            if n > max_binary {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "binary payload exceeds limit",
+                ));
+            }
             let mut payload = vec![0u8; n];
             reader.read_exact(&mut payload).await?;
             buf.extend_from_slice(&payload);
@@ -773,6 +907,20 @@ async fn read_response<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::R
 // Idle connection
 // ---------------------------------------------------------------------------
 
+/// How an idle session ended.
+enum IdleOutcome {
+    /// The session never became usable (connect, greeting or auth failed):
+    /// MPD is down or refusing connections — back off.
+    NotEstablished,
+    /// The session established but died before serving a single idle batch —
+    /// a server that accepts and immediately drops. Retrying in a tight loop
+    /// would only hammer it, so back off like [`IdleOutcome::NotEstablished`].
+    Dropped,
+    /// The session served at least one idle batch before dying: a transient
+    /// drop after real service — retry quickly.
+    Served,
+}
+
 async fn idle_loop(
     config: MpdConfig,
     cmd_tx: mpsc::Sender<Request>,
@@ -781,28 +929,30 @@ async fn idle_loop(
 ) {
     let mut backoff = Duration::from_millis(250);
     loop {
-        let was_connected = idle_session(&config, &cmd_tx, &events, &snap).await;
-        if !was_connected {
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(10));
-            continue;
+        match idle_session(&config, &cmd_tx, &events, &snap).await {
+            IdleOutcome::Served => {
+                backoff = Duration::from_millis(250);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            IdleOutcome::NotEstablished | IdleOutcome::Dropped => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+            }
         }
-        backoff = Duration::from_millis(250);
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
 /// Run one idle session: connect, handshake, then keep issuing `idle` until the
-/// connection dies. Returns true if a connection was established.
+/// connection dies.
 async fn idle_session(
     config: &MpdConfig,
     cmd_tx: &mpsc::Sender<Request>,
     events: &broadcast::Sender<MpdEvent>,
     snap: &watch::Sender<Snapshot>,
-) -> bool {
+) -> IdleOutcome {
     let stream = match TcpStream::connect((config.host.as_str(), config.port)).await {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => return IdleOutcome::NotEstablished,
     };
     let _ = stream.set_nodelay(true);
     let (r, mut w) = stream.into_split();
@@ -810,27 +960,38 @@ async fn idle_session(
 
     let mut greeting = String::new();
     if reader.read_line(&mut greeting).await.is_err() || !greeting.trim().starts_with("OK") {
-        return false;
+        return IdleOutcome::NotEstablished;
     }
     if let Some(pw) = &config.password {
         let line = format!("password {}\n", quote_arg(pw));
         if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
-            return false;
+            return IdleOutcome::NotEstablished;
         }
         let mut resp = String::new();
         if reader.read_line(&mut resp).await.is_err() || !resp.trim().starts_with("OK") {
-            return false;
+            return IdleOutcome::NotEstablished;
         }
     }
 
-    // Connected; keep issuing idle until the connection dies.
+    // Connected; keep issuing idle until the connection dies. `served`
+    // distinguishes a session that died before any exchange (a server that
+    // accepts and drops must not be retried in a tight loop) from one that
+    // provided real service and then dropped (retry quickly).
+    let mut served = false;
+    let outcome = |served: bool| {
+        if served {
+            IdleOutcome::Served
+        } else {
+            IdleOutcome::Dropped
+        }
+    };
     loop {
         // `output` and `partition` (MPD ≥ 0.21) notify output/partition
         // changes made by other clients, which the status snapshot alone
         // would not surface.
         let idle_cmd = "idle player mixer options playlist database output partition\n";
         if w.write_all(idle_cmd.as_bytes()).await.is_err() || w.flush().await.is_err() {
-            return true;
+            return outcome(served);
         }
         let mut line = String::new();
         loop {
@@ -839,17 +1000,18 @@ async fn idle_session(
             // would never re-issue `idle` after the first change.
             line.clear();
             match reader.read_line(&mut line).await {
-                Ok(0) => return true,
+                Ok(0) => return outcome(served),
                 Ok(_) => {
+                    served = true;
                     let t = line.trim();
                     if t == "OK" {
                         break; // batch done; re-issue idle
                     }
                     if let Some(kind) = t.strip_prefix("changed: ") {
-                        handle_change(kind, cmd_tx, events, snap).await;
+                        handle_change(kind, cmd_tx, events, snap, config.command_timeout).await;
                     }
                 }
-                Err(_) => return true,
+                Err(_) => return outcome(served),
             }
         }
     }
@@ -860,6 +1022,7 @@ async fn handle_change(
     cmd_tx: &mpsc::Sender<Request>,
     events: &broadcast::Sender<MpdEvent>,
     snap: &watch::Sender<Snapshot>,
+    timeout: Duration,
 ) {
     let kind = kind.trim();
     // `changed: database` fires both when a database update starts and when it
@@ -872,7 +1035,7 @@ async fn handle_change(
     }
     match kind {
         "database" | "player" | "playlist" | "options" | "mixer" | "output" | "partition" => {
-            if let Some(s) = fetch_snapshot(cmd_tx).await {
+            if let Some(s) = fetch_snapshot(cmd_tx, timeout).await {
                 let _ = snap.send(s.clone());
                 let _ = events.send(MpdEvent::Snapshot(Box::new(s)));
             }

@@ -7,7 +7,7 @@ mod client;
 mod protocol;
 mod types;
 
-pub use client::{MpdClient, MpdConfig};
+pub use client::{InvalidArgument, MpdClient, MpdConfig};
 pub use types::{
     AudioOutput, Browse, Capabilities, DbStats, DirEntry, MpdEvent, PlayState, Snapshot, Song,
     Status,

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use axum::body::Bytes;
@@ -19,6 +19,12 @@ pub async fn albumart(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let uri = param(&params, "uri").ok_or_else(|| ApiError::bad_request("missing ?uri="))?;
+    // The uri is interpolated into protocol commands; a newline would inject
+    // a second command (see `MpdClient`). Reject it as a client error before
+    // any I/O happens.
+    if uri.contains(['\n', '\r']) {
+        return Err(ApiError::bad_request("uri contains a newline"));
+    }
     let key = format!("art:{uri}");
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
@@ -47,7 +53,12 @@ pub async fn albumart(
 
 fn art_response(value: Bytes, etag: &str, mime: &str) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, mime.parse().expect("valid mime"));
+    // The mime may come from the server's `type:` line: treat an unparseable
+    // value as opaque binary instead of panicking on external data.
+    let content_type = mime
+        .parse()
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(
         header::CACHE_CONTROL,
         ART_CACHE_CONTROL.parse().expect("valid header"),

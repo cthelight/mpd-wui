@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{get, post};
+use tokio::sync::broadcast;
 
 use mpd_client::{MpdClient, MpdEvent};
 
@@ -31,6 +32,14 @@ pub struct AppState {
     pub cache: Arc<Cache>,
     /// In-process copy of the whole library for local (in-process) search.
     pub library: Arc<LibraryStore>,
+    /// Serializes the multi-step queue-replacing flows (`play` with `clear`,
+    /// `add_and_play`, `add_after_current`). Individual MPD commands are
+    /// serialized by the command connection, but these flows span several
+    /// commands (append → count → delete), and two concurrent requests would
+    /// interleave their steps: a positional delete could then remove the
+    /// other request's songs. One lock makes every sequence atomic with
+    /// respect to the others.
+    pub queue_seq: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -39,6 +48,7 @@ impl AppState {
             client,
             cache: Arc::new(Cache::new()),
             library: Arc::new(LibraryStore::new(library_ttl)),
+            queue_seq: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -87,10 +97,20 @@ pub fn router(state: AppState) -> Router {
 pub fn spawn_cache_invalidation(state: AppState) {
     tokio::spawn(async move {
         let mut events = state.client.events();
-        while let Ok(event) = events.recv().await {
-            if matches!(event, MpdEvent::DatabaseChanged) {
-                state.cache.clear();
-                state.library.invalidate();
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    if matches!(event, MpdEvent::DatabaseChanged) {
+                        state.cache.clear();
+                        state.library.invalidate();
+                    }
+                }
+                // A lagged receiver drops events but must survive: exiting
+                // the loop here would silently freeze cache invalidation
+                // until the process restarts. The next event re-syncs the
+                // view (the same pattern the WS handler uses).
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });

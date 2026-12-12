@@ -977,6 +977,88 @@ async fn albumart_missing_returns_404() {
 }
 
 #[tokio::test]
+async fn albumart_rejects_newline_uri_with_400() {
+    let (router, _state, _mock) = app().await;
+    // `%0A` decodes to a newline in the uri parameter; it can never go on
+    // the protocol wire, so it is a client error, refused before any I/O.
+    let (status, _, body) = call(&router, get("/api/albumart?uri=a%0Ab.flac")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(as_json(&body)["error"].is_string());
+}
+
+#[tokio::test]
+async fn albumart_invalid_mime_falls_back_to_octet_stream() {
+    let initial = MockState {
+        // A control character mid-value: not a valid header value. The route
+        // must degrade to opaque binary instead of panicking on
+        // server-derived data.
+        art: Some((vec![1, 2, 3], "image\rpng".to_string())),
+        ..Default::default()
+    };
+    let (router, _state, _mock) = app_with(initial).await;
+
+    let (status, headers, body) = call(&router, get("/api/albumart?uri=song.flac")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, axum::body::Bytes::copy_from_slice(&[1, 2, 3]));
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).expect("content-type"),
+        "application/octet-stream"
+    );
+}
+
+#[tokio::test]
+async fn seek_rejects_non_finite_time_with_400() {
+    let (router, _state, _mock) = app().await;
+
+    // `1e39` is finite as f64 but overflows f32 to infinity. It must be
+    // refused as a client error, not forwarded to MPD as `seekcur inf`
+    // (a generic 502).
+    let (status, _, body) = call(&router, post_raw("/api/seek", r#"{"time": 1e39}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        as_json(&body)["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("finite"),
+        "unexpected error: {body:?}"
+    );
+}
+
+#[tokio::test]
+async fn queue_add_rejects_newline_path_with_400() {
+    let (router, _state, mock) = app().await;
+    let bad_path = "a\nb.flac";
+
+    // Validation path (`play: true`): the lsinfo probe refuses the newline
+    // before the queue is touched.
+    let (status, _, body) = call(
+        &router,
+        post_json(
+            "/api/queue/add",
+            &json!({"targets": [{"path": bad_path}], "play": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(as_json(&body)["error"].is_string());
+
+    // Plain append path: `add` refuses it too.
+    let (status, _, _) = call(
+        &router,
+        post_json("/api/queue/add", &json!({"targets": [{"path": bad_path}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The queue was never touched.
+    assert_eq!(mock.command_count("add").await, 0);
+    assert_eq!(mock.command_count("lsinfo").await, 0);
+    let (status, _, body) = call(&router, get("/api/playlist")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(as_json(&body).as_array().map(<Vec<Value>>::len), Some(0));
+}
+
+#[tokio::test]
 async fn cache_is_cleared_on_database_change() {
     let initial = MockState {
         art: Some((vec![9, 9], "image/jpeg".to_string())),

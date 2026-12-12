@@ -23,6 +23,12 @@ struct Entry {
 }
 
 /// In-process library cache.
+///
+/// Memory note: a background refresh briefly holds two snapshots — the stale
+/// one still referenced by in-flight searches and the new one being built —
+/// before the swap. At roughly 100 bytes per track this stays irrelevant well
+/// past a million tracks; it is the first thing to revisit if the design ever
+/// needs to scale beyond a personal library.
 pub struct LibraryStore {
     ttl: Duration,
     /// Never held across an `.await`: the snapshot is swapped in only after the

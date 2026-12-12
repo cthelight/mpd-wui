@@ -17,6 +17,9 @@ pub async fn play(
 ) -> Result<StatusCode, ApiError> {
     let req = json_body(body)?;
     if req.clear {
+        // Hold the sequence lock for the whole append → count → delete flow
+        // (see `AppState::queue_seq`).
+        let _guard = state.queue_seq.lock().await;
         play_only(&state.client, req.position, req.id).await?;
     } else {
         match (req.position, req.id) {

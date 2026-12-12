@@ -718,3 +718,106 @@ async fn command_times_out_when_server_never_replies() {
     let err = client.status().await.expect_err("must time out");
     assert!(err.to_string().contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn seek_rejects_non_finite_time() {
+    let server = MockMpd::start(MockState::default()).await;
+    let client = MpdClient::connect(config_for(server.port())).await;
+
+    // `inf`/`NaN` would format onto the command line and be rejected by MPD
+    // as a generic error; the client refuses them as client errors instead.
+    for time in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let err = client.seek(time).await.expect_err("non-finite seek");
+        assert!(
+            err.downcast_ref::<mpd_client::InvalidArgument>().is_some(),
+            "expected InvalidArgument, got: {err}"
+        );
+    }
+
+    // Finite values still go through — including negatives, which the
+    // protocol defines as a seek relative to the current position.
+    client.seek(12.5).await.expect("finite seek");
+    client.seek(-5.0).await.expect("relative seek");
+}
+
+#[tokio::test]
+async fn newline_bearing_values_never_reach_the_wire() {
+    let server = MockMpd::start(MockState::default()).await;
+    let client = MpdClient::connect(config_for(server.port())).await;
+
+    // A raw newline would terminate the command line and inject a second
+    // command; every user-supplied string entry point must refuse it before
+    // anything is sent.
+    let bad = "a\nb";
+    for result in [
+        client.add(bad).await,
+        client.lsinfo(bad).await.map(|_| ()),
+        client.update(Some(bad)).await.map(|_| ()),
+        client.rescan(Some(bad)).await.map(|_| ()),
+        client.count(&[("Artist", bad)], "==").await.map(|_| ()),
+        client.searchadd(&[("Artist", bad)], "==").await.map(|_| ()),
+        client.list("artist", Some(bad), None).await.map(|_| ()),
+        client.set_partition(bad).await,
+    ] {
+        let err = result.expect_err("newline value must be rejected");
+        assert!(
+            err.downcast_ref::<mpd_client::InvalidArgument>().is_some(),
+            "expected InvalidArgument, got: {err}"
+        );
+    }
+
+    // Nothing was sent: the command connection only carried the startup
+    // handshake, none of which are the commands above.
+    for cmd in [
+        "add",
+        "lsinfo",
+        "update",
+        "rescan",
+        "count",
+        "searchadd",
+        "list",
+        "partition",
+    ] {
+        assert_eq!(
+            server.command_count(cmd).await,
+            0,
+            "{cmd} reached the server"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_picture_times_out_on_a_stalled_server() {
+    let server = MockMpd::start(MockState {
+        stall_commands: vec!["readpicture".to_string(), "albumart".to_string()],
+        ..Default::default()
+    })
+    .await;
+    let mut config = config_for(server.port());
+    config.command_timeout = Duration::from_millis(200);
+    let client = MpdClient::connect(config).await;
+
+    // Both art variants stall: every I/O step on the ephemeral connection is
+    // bounded, so the caller gets "no art" instead of waiting forever.
+    let started = Instant::now();
+    assert!(client.read_picture("song.flac").await.is_none());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "art read was not bounded"
+    );
+}
+
+#[tokio::test]
+async fn read_picture_refuses_oversized_art() {
+    // 33 MiB of "art", over the 32 MiB cap. The declared `binary:` size is
+    // rejected before the payload is read, so the client never allocates it.
+    let big = vec![0xAB; 33 * 1024 * 1024];
+    let server = MockMpd::start(MockState {
+        art: Some((big, "image/png".to_string())),
+        ..Default::default()
+    })
+    .await;
+    let client = MpdClient::connect(config_for(server.port())).await;
+
+    assert!(client.read_picture("song.flac").await.is_none());
+}

@@ -67,15 +67,29 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "serving MPD web UI");
 
-    tokio::select! {
-        result = axum::serve(listener, app) => result?,
-        _ = shutdown_signal() => {
-            tracing::info!("shutdown signal received");
-        }
+    // Graceful shutdown: stop accepting and let in-flight requests drain,
+    // instead of dropping the server future (which kills them mid-request).
+    // The drain is capped: open WebSocket connections never close on their
+    // own, so an unbounded drain would only end in SIGKILL after the
+    // container's grace period anyway.
+    let shutdown = async {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received; draining in-flight requests");
+    };
+    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    match tokio::time::timeout(SHUTDOWN_DRAIN, serve).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!(
+            "drain timed out after {SHUTDOWN_DRAIN:?}; closing remaining connections"
+        ),
     }
+    tracing::info!("stopped");
 
     Ok(())
 }
+
+/// How long in-flight requests may keep running after a shutdown signal.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 /// Resolves on SIGINT or SIGTERM.
 ///

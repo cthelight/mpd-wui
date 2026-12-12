@@ -48,7 +48,20 @@ function setMpd(up, message) {
 // `/status` queues behind a dead command connection for up to the server's
 // 60s command timeout, so bound the probe client-side to keep the banner
 // responsive. A successful probe doubles as a state refresh.
-async function probeMpd() {
+//
+// Single-flight: the initial probe (loadInitial) and the WebSocket's onopen
+// probe fire nearly simultaneously at startup; without this both would fetch
+// `/status` back to back.
+let probeInFlight = null;
+function probeMpd() {
+  if (probeInFlight) return probeInFlight;
+  probeInFlight = doProbeMpd().finally(() => {
+    probeInFlight = null;
+  });
+  return probeInFlight;
+}
+
+async function doProbeMpd() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
@@ -96,16 +109,30 @@ const actions = {
     send("/stop", {});
   },
   seek(time) {
-    send("/seek", { time });
+    // Optimistic: move the playhead immediately, then resync from the server
+    // if MPD rejects the seek (same pattern as `toggleOption` below).
     if (state.snapshot) {
       state.snapshot.status.elapsed = time;
       state.lastSync = performance.now();
       mountedViews.forEach((view) => view.progress(time));
     }
+    setPending(1);
+    post("/seek", { time })
+      .catch((err) => {
+        fail(err);
+        get("/status").then(setSnapshot).catch(() => {});
+      })
+      .finally(() => setPending(-1));
   },
   volume(value) {
-    send("/volume", { value });
     if (state.snapshot) state.snapshot.status.volume = value;
+    setPending(1);
+    post("/volume", { value })
+      .catch((err) => {
+        fail(err);
+        get("/status").then(setSnapshot).catch(() => {});
+      })
+      .finally(() => setPending(-1));
   },
   toggleOption(key) {
     if (!state.snapshot) return;
@@ -160,6 +187,11 @@ function ensureView(name) {
   if (viewPanes[name]) return;
   const pane = document.createElement("div");
   pane.className = "view-pane";
+  // Complete the tablist pattern: each pane is the tabpanel its tab points
+  // at (see `aria-controls` in index.html).
+  pane.id = `panel-${name}`;
+  pane.setAttribute("role", "tabpanel");
+  pane.setAttribute("aria-labelledby", `tab-${name}`);
   pane.hidden = true;
   viewEl.appendChild(pane);
   viewPanes[name] = pane;
@@ -199,10 +231,13 @@ function applyRoute(route) {
   state.view = route.view;
   // Synced on every apply (not just on a switch) so the first apply — which
   // may re-select an already-active tab — still lands on a consistent state.
+  // The tabindex roams with the selection (WAI-ARIA tabs pattern): only the
+  // active tab is in the tab order, arrow keys move between them (below).
   document.querySelectorAll(".tab").forEach((button) => {
     const active = button.dataset.view === route.view;
     button.classList.toggle("active", active);
     button.setAttribute("aria-selected", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
   });
   if (switched) renderView();
   if (route.view === "library") libraryView?.restore(route);
@@ -228,8 +263,11 @@ function connect() {
   ws.onopen = () => {
     wsAttempts = 0;
     // The link is up, but the server may be pushing a stale snapshot while
-    // MPD is down; probe to learn the real state.
-    probeMpd();
+    // MPD is down; probe to learn the real state. Skip the probe when we
+    // already know MPD is reachable: the server's first message is a fresh
+    // snapshot, and the disconnected/reconnected events keep `mpdUp` honest
+    // from then on.
+    if (!mpdUp) probeMpd();
   };
   ws.onmessage = (event) => {
     let message;
@@ -280,6 +318,37 @@ document.querySelectorAll(".tab").forEach((button) => {
     const view = button.dataset.view;
     navigate(view === "library" ? libraryRoute() : { view });
   });
+});
+
+// Keyboard support for the tablist: arrows/Home/End move focus and activate,
+// as the WAI-ARIA tabs pattern requires. stopPropagation keeps the global
+// seek/volume arrow shortcuts from swallowing the keys while a tab has focus.
+const tablist = document.querySelector(".tabs");
+tablist?.addEventListener("keydown", (event) => {
+  const tabs = [...tablist.querySelectorAll(".tab")];
+  const pos = tabs.indexOf(document.activeElement);
+  if (pos < 0) return;
+  let next;
+  switch (event.key) {
+    case "ArrowRight":
+      next = (pos + 1) % tabs.length;
+      break;
+    case "ArrowLeft":
+      next = (pos - 1 + tabs.length) % tabs.length;
+      break;
+    case "Home":
+      next = 0;
+      break;
+    case "End":
+      next = tabs.length - 1;
+      break;
+    default:
+      return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  tabs[next].focus();
+  tabs[next].click();
 });
 
 // The wordmark is the app's home affordance: clicking it returns to the Now

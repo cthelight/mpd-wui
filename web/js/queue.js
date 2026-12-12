@@ -203,12 +203,19 @@ export function mountQueue(container, state) {
   list.addEventListener("dragstart", (event) => {
     const row = event.target.closest(".queue-row");
     if (!row) return;
-    dragging = { id: Number(row.dataset.id), index: Number(row.dataset.index) };
+    const rawId = row.dataset.id;
+    if (rawId === "") {
+      // Without a stable playlist id there is nothing to move by (a
+      // positional move would race concurrent queue changes); skip the drag.
+      event.preventDefault();
+      return;
+    }
+    dragging = { id: Number(rawId) };
     row.classList.add("dragging");
     section.classList.add("is-dragging");
     refreshRects();
     event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", String(dragging.id));
+    event.dataTransfer.setData("text/plain", rawId);
   });
 
   function clearDragState() {
@@ -263,10 +270,23 @@ export function mountQueue(container, state) {
   section.addEventListener("drop", (event) => {
     event.preventDefault();
     if (!dragging || !dropTarget) return;
-    const targetIndex = Number(dropTarget.row.dataset.index);
+    // Resolve both ends by id at drop time: the list may have re-rendered
+    // mid-drag (a `playlist_version` bump), which shifts every index the
+    // rows were captured with. Rows without a stable playlist id fall back
+    // to their DOM index; a target that vanished mid-drag aborts the drop.
+    const fromIndex = songs.findIndex((song) => song.id === dragging.id);
+    const targetRawId = dropTarget.row.dataset.id;
+    const targetIndex =
+      targetRawId === ""
+        ? Number(dropTarget.row.dataset.index)
+        : songs.findIndex((song) => song.id === Number(targetRawId));
+    if (fromIndex < 0 || !Number.isInteger(targetIndex) || targetIndex < 0) {
+      clearDragState();
+      return;
+    }
     let to = dropTarget.after ? targetIndex + 1 : targetIndex;
-    if (dragging.index < to) to -= 1;
-    if (to !== dragging.index) act("move", { id: dragging.id, to });
+    if (fromIndex < to) to -= 1;
+    if (to !== fromIndex) act("move", { id: dragging.id, to });
   });
 
   return {

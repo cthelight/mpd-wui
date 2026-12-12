@@ -23,10 +23,16 @@ pub async fn add(
         "queue add request"
     );
     if req.play {
+        // Hold the sequence lock for the whole validate → append → delete
+        // flow (see `AppState::queue_seq`).
+        let _guard = state.queue_seq.lock().await;
         add_and_play(&state, &req.targets).await
     } else if req.position == AddPosition::AfterCurrent {
+        let _guard = state.queue_seq.lock().await;
         add_after_current(&state.client, &req.targets).await
     } else {
+        // Plain appends are single commands each; MPD serializes them and
+        // interleaved appends are harmless, so no lock is needed here.
         for target in &req.targets {
             add_target(&state.client, target).await?;
         }
@@ -146,13 +152,19 @@ async fn add_after_current(
 /// Check that a target would actually add songs, before the queue is touched.
 async fn validate_target(client: &MpdClient, target: &QueueTarget) -> Result<(), ApiError> {
     match target {
-        QueueTarget::Path { path } => {
-            client
-                .lsinfo(path)
-                .await
-                .map_err(|_| ApiError::not_found(format!("no such path: {path}")))?;
-            Ok(())
-        }
+        QueueTarget::Path { path } => match client.lsinfo(path).await {
+            Ok(_) => Ok(()),
+            // Keep the client's bad-request classification (e.g. a path with
+            // a newline that can never go on the wire); everything else is a
+            // plain "no such path".
+            Err(e) if e.downcast_ref::<mpd_client::InvalidArgument>().is_some() => {
+                Err(ApiError::bad_request(e.to_string()))
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, path, "lsinfo validation failed");
+                Err(ApiError::not_found(format!("no such path: {path}")))
+            }
+        },
         QueueTarget::Artist { artist } => count_target(client, "Artist", artist).await,
         QueueTarget::Album { album } => count_target(client, "Album", album).await,
         QueueTarget::AlbumArtist { albumartist } => {
@@ -171,6 +183,13 @@ async fn count_target(client: &MpdClient, tag: &str, value: &str) -> Result<(), 
         Ok(())
     }
 }
+
+// Queue mutations (remove/clear/move/shuffle) deliberately do NOT call
+// `client.refresh()`: the `changed: playlist` idle event already announces
+// them, and the race that event can lose (see `MpdClient::refresh`) is
+// covered on the frontend, which re-fetches the queue after every action.
+// Pushing a snapshot here would additionally race the idle loop's own
+// snapshot for the same change.
 
 pub async fn remove(
     State(state): State<AppState>,

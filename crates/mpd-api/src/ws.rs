@@ -1,5 +1,8 @@
 //! One-way WebSocket: server pushes player snapshots and database notices.
 
+use std::time::Duration;
+
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
@@ -8,6 +11,12 @@ use serde_json::json;
 use mpd_client::{MpdEvent, Snapshot};
 
 use crate::AppState;
+
+/// WebSocket keepalive. Proxies and NATs silently drop idle connections; a
+/// periodic ping (the browser answers with a pong, which the recv branch
+/// absorbs) keeps the link warm and surfaces dead peers — a failed ping send
+/// ends the session and the frontend reconnects.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -30,6 +39,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             return;
         }
     }
+
+    let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await; // skip the interval's immediate first tick
 
     loop {
         tokio::select! {
@@ -54,6 +67,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 Some(Ok(_)) => {}
                 Some(Err(_)) => return,
             },
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    return;
+                }
+            }
         }
     }
 }

@@ -42,6 +42,12 @@ impl std::error::Error for ApiError {}
 
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
+        // A value the client refused to put on the wire (a newline in a path,
+        // a non-finite seek) is a bad request, not an upstream failure.
+        if err.downcast_ref::<mpd_client::InvalidArgument>().is_some() {
+            tracing::debug!(error = %err, "rejected invalid argument");
+            return Self::bad_request(err.to_string());
+        }
         Self::upstream(err)
     }
 }
