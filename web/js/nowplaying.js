@@ -1,6 +1,7 @@
 // Now Playing view and the persistent mini-player.
 import { artUrl } from "./api.js";
 import { icon } from "./icons.js";
+import { labelFor } from "./router.js";
 
 export function formatTime(value) {
   const total = Math.max(0, Math.floor(Number(value) || 0));
@@ -18,11 +19,6 @@ function displayTitle(song) {
 function displayArtist(song) {
   if (!song) return "";
   return song.artist || song.albumartist || "";
-}
-
-function displayAlbum(song) {
-  if (!song) return "";
-  return song.album || song.albumartist || "";
 }
 
 const FORMAT_BY_EXT = {
@@ -193,14 +189,26 @@ function makeUpdate(container) {
   return function update(snapshot) {
     const status = snapshot.status;
     const song = snapshot.song;
+    // Remembered so the library-link buttons can read the current song on
+    // click (the markup itself is static).
+    container._song = song;
 
     setArt(container.querySelector("[data-art]"), song);
     const title = container.querySelector("[data-title]");
     const artist = container.querySelector("[data-artist]");
     const album = container.querySelector("[data-album]");
     if (title) title.textContent = displayTitle(song);
-    if (artist) artist.textContent = displayArtist(song);
-    if (album) album.textContent = displayAlbum(song);
+    if (artist) {
+      // In Now Playing these are link buttons: hide the one whose value is
+      // missing (the album line deliberately has no albumartist fallback —
+      // it links to the album, so a fallback would link nowhere).
+      artist.textContent = displayArtist(song);
+      if (artist.tagName === "BUTTON") artist.hidden = !artist.textContent;
+    }
+    if (album) {
+      album.textContent = song?.album || "";
+      if (album.tagName === "BUTTON") album.hidden = !album.textContent;
+    }
     const format = container.querySelector("[data-format]");
     if (format) format.textContent = formatMetaLine(status, song);
 
@@ -230,14 +238,14 @@ function makeProgress(container) {
   };
 }
 
-export function mountNowPlaying(container, actions) {
+export function mountNowPlaying(container, actions, navigate) {
   container.innerHTML = `
     <section class="np">
       <div class="np-art" data-art></div>
       <div class="np-meta">
         <h1 class="np-title" data-title>Nothing playing</h1>
-        <p class="np-artist" data-artist></p>
-        <p class="np-album" data-album></p>
+        <p class="np-artist"><button type="button" class="np-link" data-artist hidden></button></p>
+        <p class="np-album"><button type="button" class="np-link" data-album hidden></button></p>
         <p class="np-format" data-format></p>
       </div>
       <div class="np-progress">
@@ -269,6 +277,39 @@ export function mountNowPlaying(container, actions) {
   bindVolume(container, actions);
   bindModes(container, actions);
   bindSeek(container, actions);
+
+  // Artist/album names double as links into the Library, drilled straight to
+  // the matching collection frame (artist → their albums, album → its songs).
+  // The album drill goes through the album artist when known, so same-named
+  // albums by different artists stay distinguishable.
+  container.querySelector("[data-artist]")?.addEventListener("click", () => {
+    const song = container._song;
+    const name = song?.artist || song?.albumartist;
+    const key = song?.artist ? "artist" : "albumartist";
+    if (!name || !navigate) return;
+    navigate({
+      view: "library",
+      mode: key,
+      coll: [
+        { key, label: labelFor(key) },
+        { key, value: name, label: name },
+      ],
+    });
+  });
+  container.querySelector("[data-album]")?.addEventListener("click", () => {
+    const song = container._song;
+    if (!song?.album || !navigate) return;
+    const albumartist = song.albumartist || song.artist;
+    const coll = albumartist
+      ? [
+          { key: "albumartist", label: labelFor("albumartist") },
+          { key: "albumartist", value: albumartist, label: albumartist },
+          { key: "album", value: song.album, label: song.album },
+        ]
+      : [{ key: "album", label: labelFor("album") }, { key: "album", value: song.album, label: song.album }];
+    navigate({ view: "library", mode: coll[0].key, coll });
+  });
+
   return {
     update: makeUpdate(container),
     progress: makeProgress(container),

@@ -167,6 +167,11 @@ function renderSnapshot() {
   mountedViews.forEach((view) => view.update(state.snapshot));
 }
 
+const announceEl = document.getElementById("np-announce");
+// Track changes are otherwise a silent text swap; announce them through the
+// hidden live region so screen-reader users hear what started playing.
+let lastAnnouncedSong = null;
+
 function setSnapshot(snapshot) {
   state.snapshot = snapshot;
   state.lastSync = performance.now();
@@ -174,6 +179,16 @@ function setSnapshot(snapshot) {
   const song = snapshot?.song;
   const name = song?.title || (song?.file ? song.file.split("/").pop() : "");
   document.title = name ? `${name} · ${config.appTitle}` : config.appTitle;
+
+  // Only announce when the song itself changes — status snapshots arrive on
+  // every play/pause/seek, and repeating the same title would be noise.
+  const songKey = song ? `${song.id ?? ""}|${song.file ?? ""}` : null;
+  if (announceEl && songKey !== lastAnnouncedSong) {
+    lastAnnouncedSong = songKey;
+    announceEl.textContent = song
+      ? `Now playing: ${name}${song.artist ? ` — ${song.artist}` : ""}`
+      : "Stopped";
+  }
 }
 
 function interpolatedElapsed() {
@@ -204,7 +219,7 @@ function ensureView(name) {
   viewPanes[name] = pane;
 
   if (name === "nowplaying") {
-    const view = mountNowPlaying(pane, actions);
+    const view = mountNowPlaying(pane, actions, navigate);
     if (state.snapshot) view.update(state.snapshot);
     mountedViews.push(view);
   } else if (name === "queue") {

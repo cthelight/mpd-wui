@@ -153,6 +153,31 @@ input[type="range"] {
 .np-album { margin: 4px 0 0; color: var(--fg-dim); }
 .np-format { margin: 4px 0 0; font-size: 0.8rem; color: var(--fg-dim); }
 .np-format:empty { display: none; }
+/* Artist/album links into the library: keep the quiet metadata look, add a
+   dotted underline so the affordance is visible, light up on hover/focus. */
+.np-link {
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  border-bottom: 1px dotted currentColor;
+  border-radius: 0;
+}
+.np-link:hover,
+.np-link:focus-visible { color: var(--accent); border-bottom-style: solid; }
+
+/* Off-screen but announced by assistive technology. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 
 .np-progress,
 .mini-progress {
