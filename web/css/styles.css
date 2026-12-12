@@ -678,6 +678,70 @@ input[type="range"] {
 .toast.success { border-color: var(--ok); }
 .toast.info { border-color: var(--accent); }
 
+/* Keyboard-shortcuts help button + dialog */
+.help-btn {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--fg-dim);
+  display: grid;
+  place-items: center;
+  font-size: 0.9em;
+}
+.help-btn:hover { color: var(--fg); border-color: var(--accent); }
+
+.shortcuts {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  color: var(--fg);
+  padding: 0;
+  width: calc(100% - 32px);
+  max-width: 420px;
+}
+.shortcuts::backdrop { background: rgb(0 0 0 / 0.55); }
+.shortcuts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.shortcuts-header h2 { margin: 0; font-size: 1.05rem; }
+.dialog-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--fg-dim);
+  font-size: 1.2em;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+.dialog-close:hover { color: var(--fg); background: var(--bg); }
+.shortcut-list { margin: 0; padding: 12px 16px; display: grid; gap: 8px; }
+.shortcut-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.shortcut-list dt { margin: 0; }
+.shortcut-list dd { margin: 0; color: var(--fg-dim); text-align: right; }
+kbd {
+  font: inherit;
+  font-size: 0.85em;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.shortcuts .card-hint { padding: 0 16px 14px; }
+
 /* Mobile (kept last so it wins the cascade): a layout that fits a narrow
    column, with thumb-sized touch targets. */
 @media (max-width: 700px) {
@@ -739,4 +803,17 @@ input[type="range"] {
 
   /* The minibar is taller on mobile; keep toasts above it. */
   .toasts { bottom: calc(116px + env(safe-area-inset-bottom)); }
+}
+
+/* Respect the OS reduced-motion preference: collapse transitions/animations.
+   Kept last so it wins over the motion set above (toast fades, hover easing). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

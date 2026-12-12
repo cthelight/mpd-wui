@@ -19,6 +19,7 @@
         <button class="tab" id="tab-library" data-view="library" role="tab" aria-selected="false" aria-controls="panel-library" tabindex="-1">Library</button>
         <button class="tab" id="tab-settings" data-view="settings" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1">Settings</button>
       </nav>
+      <button class="help-btn" type="button" data-help aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
     </header>
     <div id="conn-banner" class="conn-banner" role="status" hidden>
       <span data-banner-msg></span>
@@ -26,6 +27,23 @@
     </div>
     <main id="view" class="view"></main>
     <footer class="minibar" id="minibar"></footer>
+    <dialog id="shortcuts-dialog" class="shortcuts" aria-labelledby="shortcuts-title">
+      <div class="shortcuts-header">
+        <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+        <button class="dialog-close" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <dl class="shortcut-list">
+        <div><dt><kbd>Space</kbd></dt><dd>Play / pause</dd></div>
+        <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Seek ±10s</dd></div>
+        <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volume ±5</dd></div>
+        <div><dt><kbd>N</kbd></dt><dd>Next track</dd></div>
+        <div><dt><kbd>P</kbd></dt><dd>Previous track</dd></div>
+        <div><dt><kbd>S</kbd></dt><dd>Stop</dd></div>
+        <div><dt><kbd>R</kbd></dt><dd>Toggle repeat</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>This help</dd></div>
+      </dl>
+      <p class="card-hint">Shortcuts apply except while typing in a field, or when a control that uses the key (a button, tab or list row) has focus.</p>
+    </dialog>
   </div>
   <script type="module" src="/js/app.js"></script>
 </body>

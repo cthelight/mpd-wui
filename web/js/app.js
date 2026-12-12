@@ -368,6 +368,19 @@ document.querySelector("[data-banner-retry]")?.addEventListener("click", () => {
   probeMpd();
 });
 
+// Keyboard-shortcuts help dialog. showModal() gives us focus trapping and
+// Escape-to-close for free; clicking the backdrop (the dialog element itself)
+// also closes it.
+const shortcutsDialog = document.getElementById("shortcuts-dialog");
+function openShortcuts() {
+  if (shortcutsDialog && !shortcutsDialog.open) shortcutsDialog.showModal();
+}
+document.querySelector("[data-help]")?.addEventListener("click", openShortcuts);
+shortcutsDialog?.querySelector("[data-close]")?.addEventListener("click", () => shortcutsDialog.close());
+shortcutsDialog?.addEventListener("click", (event) => {
+  if (event.target === shortcutsDialog) shortcutsDialog.close();
+});
+
 // Keys typed into a field must never trigger a shortcut.
 function isTextEntry(target) {
   return Boolean(target?.closest?.("input, textarea, select, [contenteditable='true']"));
@@ -448,6 +461,9 @@ document.addEventListener("keydown", (event) => {
     case "r":
     case "R":
       actions.toggleOption("repeat");
+      break;
+    case "?":
+      openShortcuts();
       break;
   }
 });
