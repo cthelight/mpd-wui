@@ -2,7 +2,7 @@
 import { get, post } from "./api.js";
 import { icon } from "./icons.js";
 import { formatTime } from "./nowplaying.js";
-import { escapeHtml, toast } from "./util.js";
+import { escapeHtml, toast, confirmDialog } from "./util.js";
 
 function title(song) {
   return song.title || song.file.split("/").pop() || song.file || "Unknown track";
@@ -144,6 +144,36 @@ export function mountQueue(container, state) {
     }
   }
 
+  // Remove a song, then offer an undo that re-adds it. The re-add appends to
+  // the end (MPD does not report the new id from `add`, so the original
+  // position is not recoverable); having the song back beats losing it.
+  async function removeSong(song) {
+    try {
+      await post("/queue/remove", { ids: [song.id] });
+      await refresh();
+      toast(`Removed "${title(song)}"`, {
+        type: "info",
+        action: {
+          label: "Undo",
+          onAction: async () => {
+            try {
+              await post("/queue/add", {
+                targets: [{ path: song.file }],
+                play: false,
+                position: "end",
+              });
+              await refresh();
+            } catch (err) {
+              toast(err?.message || String(err));
+            }
+          },
+        },
+      });
+    } catch (err) {
+      toast(err?.message || String(err));
+    }
+  }
+
   list.addEventListener("click", (event) => {
     if (event.target.closest(".queue-handle")) return;
     const button = event.target.closest("[data-row-act]");
@@ -153,7 +183,8 @@ export function mountQueue(container, state) {
     const index = Number(row.dataset.index);
     const action = button?.dataset.rowAct;
     if (action === "remove") {
-      act("remove", { id });
+      const song = songs.find((item) => item.id === id) || songs[index];
+      if (song) removeSong(song);
     } else if (action === "up") {
       act("move", { id, to: index - 1 });
     } else if (action === "down") {
@@ -171,16 +202,23 @@ export function mountQueue(container, state) {
     }
   });
 
-  container
-    .querySelector("[data-queue-act=shuffle]")
-    .addEventListener("click", () => {
-      if (confirm("Shuffle the queue?")) act("shuffle");
+  container.querySelector("[data-queue-act=shuffle]").addEventListener("click", async () => {
+    const ok = await confirmDialog({
+      title: "Shuffle the queue?",
+      message: "This randomises the current order, which cannot be undone.",
+      confirmLabel: "Shuffle",
     });
-  container
-    .querySelector("[data-queue-act=clear]")
-    .addEventListener("click", () => {
-      if (confirm("Clear the queue?")) act("clear");
+    if (ok) act("shuffle");
+  });
+  container.querySelector("[data-queue-act=clear]").addEventListener("click", async () => {
+    const ok = await confirmDialog({
+      title: "Clear the queue?",
+      message: "This removes every song from the queue.",
+      confirmLabel: "Clear",
+      danger: true,
     });
+    if (ok) act("clear");
+  });
 
   // Fetch the whole queue on mount: the app may already hold a snapshot
   // (from /status or WS), but no new snapshot arrives unless MPD changes,

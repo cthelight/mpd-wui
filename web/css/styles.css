@@ -666,6 +666,9 @@ input[type="range"] {
   max-width: calc(100vw - 32px);
 }
 .toast {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   background: var(--bg-elev);
   border: 1px solid var(--err);
   color: var(--fg);
@@ -677,18 +680,61 @@ input[type="range"] {
   transform: translateY(8px);
   transition: opacity 0.2s ease, transform 0.2s ease;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   /* The container is pointer-events:none so it never blocks the UI, but an
      individual toast opts back in so it can be clicked to dismiss. */
   pointer-events: auto;
   cursor: pointer;
 }
+.toast-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .toast.show { opacity: 1; transform: translateY(0); }
 /* Type variants: success reads green, info uses the accent, error the default. */
 .toast.success { border-color: var(--ok); }
 .toast.info { border-color: var(--accent); }
+/* A toast carrying an action (e.g. Undo) is not dismissed by a body click. */
+.toast.with-action { cursor: default; }
+.toast-action {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+.toast-action:hover { background: rgba(230, 162, 60, 0.15); }
+
+/* Confirmation dialog (replaces window.confirm) */
+.confirm-dialog {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  color: var(--fg);
+  padding: 0;
+  width: calc(100% - 32px);
+  max-width: 380px;
+}
+.confirm-dialog::backdrop { background: rgb(0 0 0 / 0.55); }
+.confirm-header { padding: 16px 16px 0; }
+.confirm-header h2 { margin: 0; font-size: 1.05rem; }
+.confirm-body { padding: 8px 16px 0; color: var(--fg-dim); }
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px;
+}
+.confirm-actions button {
+  padding: 7px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--fg-dim);
+}
+.confirm-actions button:hover { color: var(--fg); border-color: var(--accent); }
+.confirm-actions button.danger { color: var(--err); border-color: var(--err); }
+.confirm-actions button.danger:hover { color: #fff; background: var(--err); }
 
 /* Keyboard-shortcuts help button + dialog */
 .help-btn {
