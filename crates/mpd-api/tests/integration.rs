@@ -514,7 +514,11 @@ async fn options_change_pushes_snapshot_without_idle_notification() {
     // Wait until the command connection has primed its snapshot (the
     // distinctive volume marks that), so the stream state is deterministic.
     for _ in 0..200 {
-        if state.client.snapshot().is_some_and(|s| s.status.volume == 42) {
+        if state
+            .client
+            .snapshot()
+            .is_some_and(|s| s.status.volume == 42)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1493,9 +1497,7 @@ async fn set_partition_empty_name_rejected() {
 /// Serve the router on an ephemeral port and return its `/ws` URL, the
 /// listen address (for raw-socket clients) and a handle to shut the server
 /// down.
-async fn serve_ws(
-    state: AppState,
-) -> (String, std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+async fn serve_ws(state: AppState) -> (String, std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -1561,7 +1563,10 @@ async fn websocket_emits_heartbeats_on_the_wire() {
     }
     server.abort();
 
-    assert!(saw_fresh_status, "the first frame must carry a fresh snapshot");
+    assert!(
+        saw_fresh_status,
+        "the first frame must carry a fresh snapshot"
+    );
     assert!(
         hearts >= 3,
         "the handler must emit the app-level heartbeat every tick, saw {hearts}"
@@ -1621,7 +1626,7 @@ async fn websocket_reclaims_a_silent_peer() {
             Ok(Ok(0)) => closed = true, // FIN: the server closed the connection
             Ok(Ok(n)) => frames += n,
             Ok(Err(_)) => closed = true, // a reset also proves the server hung up
-            Err(_) => {} // tick expired; keep waiting for the close
+            Err(_) => {}                 // tick expired; keep waiting for the close
         }
     }
     server.abort();
