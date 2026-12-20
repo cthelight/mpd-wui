@@ -46,15 +46,31 @@ const bannerMsg = document.querySelector("[data-banner-msg]");
 // A success resets the ladder. Single-flighted, so a slow probe cannot stack
 // up; and every server message that arrives while the banner is up triggers
 // an immediate re-check — positive evidence the server is alive makes the
-// last probe result stale, whatever rung the ladder is on.
+// last probe result stale, whatever rung the ladder is on. A *fresh* `status`
+// frame goes one step further: it is proof about MPD itself, so it clears the
+// banner outright instead of merely re-checking (see `proofCount` below).
 const REPROBE_START_MS = 2_000;
 const REPROBE_MAX_MS = 30_000;
 let reprobeTimer = null;
 let reprobeDelayMs = REPROBE_START_MS;
 // Whether MPD is currently believed unreachable (banner showing). Drives only
-// *when* to re-check — never skips a probe or substitutes for one; the probe
-// itself stays the single source of truth.
+// *when* to re-check — never skips a probe or substitutes for one. Two pieces
+// of evidence can clear the banner: a successful probe, and a fresh `status`
+// frame off the WebSocket (see `proofCount` below).
 let bannerUp = false;
+
+// A `status` frame the server just fetched from MPD (`fresh !== false`) is
+// end-to-end proof: the server's command connection — the very channel the
+// probe measures — answered, and the answer arrived over this socket. While
+// the banner is up, that supersedes the last probe verdict directly; without
+// it, a probe whose HTTP path is the broken part (a jammed fetch pool, a
+// wedged response) could hold the banner on a server that is demonstrably
+// pushing live state — "it stayed for a while; a refresh fixed it". The
+// counter also retires any probe that started before the frame arrived (see
+// `doProbeMpd`): its verdict describes a window the proof has superseded.
+// The cached-fallback initial frame (`fresh === false`) proves nothing about
+// MPD and is deliberately ignored here.
+let proofCount = 0;
 
 function scheduleReprobe() {
   if (reprobeTimer) return;
@@ -110,11 +126,17 @@ function probeMpd() {
 async function doProbeMpd() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
+  const proofAtStart = proofCount;
   try {
     setSnapshot(await get("/status", undefined, controller.signal));
     setMpd(true);
     return true;
   } catch (err) {
+    // A fresh snapshot proved MPD alive after this probe started: the banner
+    // was already cleared on that evidence, and this stale verdict must not
+    // re-raise it — the HTTP path can be the broken part while MPD and the
+    // socket are fine.
+    if (proofCount !== proofAtStart) return false;
     // Push the next re-probe one rung out *before* setMpd, so the schedule it
     // creates uses the doubled delay: 2s, 4s, 8s, … up to the cap.
     reprobeDelayMs = Math.min(reprobeDelayMs * 2, REPROBE_MAX_MS);
@@ -356,6 +378,11 @@ function navigate(route, replace = false) {
 //    every server message triggers an immediate re-check, so a probe that
 //    failed during the network's re-association window cannot stick the
 //    banner on a healthy server (see the re-probe block above).
+// 6. A `status` frame the server just fetched from MPD (`fresh`) is
+//    end-to-end proof — the command connection answered and the frame
+//    arrived — so while the banner is up it clears the banner directly,
+//    instead of re-probing through an HTTP path that may be the broken part
+//    (see `proofCount` above).
 
 let wsAttempts = 0;
 let ws = null; // Current socket; null while disconnected and awaiting retry
@@ -500,6 +527,20 @@ function connect() {
       message = JSON.parse(event.data);
     } catch {
       return;
+    }
+    // A fresh status frame is end-to-end proof that MPD answered the server's
+    // command connection and the answer reached us. If the outage banner is
+    // up, clear it on that evidence now — the probe's HTTP path may be the
+    // very part that is broken, and re-probing through it could never clear
+    // the banner. Runs before the re-probe trigger below, so a frame that
+    // clears the banner does not also fire a redundant probe.
+    if (message.type === "status" && message.snapshot && message.fresh !== false && bannerUp) {
+      proofCount += 1;
+      setMpd(true);
+      // Notices missed while the path was down are lost — `database-changed`
+      // included — so re-sync the list views: the same contract a successful
+      // onopen probe keeps.
+      mountedViews.forEach((view) => view.refresh?.());
     }
     // Positive evidence the server is reachable: if the outage banner is
     // still up, the last probe result is stale — re-check now instead of

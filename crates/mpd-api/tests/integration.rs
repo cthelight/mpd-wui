@@ -1519,8 +1519,11 @@ async fn ws_state_with_short_tick(mock: &MockMpd) -> AppState {
 /// The frontend watchdog keys its liveness check off the app-level heartbeat
 /// frame — a regression in the handler's tick branch would silently strand
 /// clients on "stale" links. Assert the frames actually reach the wire, in
-/// order behind the initial snapshot, and that a peer which answers pongs
-/// (like a browser, below JS) is never reclaimed.
+/// order behind the initial snapshot — which must be marked `fresh` (the
+/// frontend's outage banner clears itself on that flag as end-to-end proof
+/// that MPD answered; an unmarked or stale-marked frame would strand the
+/// banner) — and that a peer which answers pongs (like a browser, below JS)
+/// is never reclaimed.
 #[tokio::test]
 async fn websocket_emits_heartbeats_on_the_wire() {
     let mock = MockMpd::start(MockState {
@@ -1547,7 +1550,10 @@ async fn websocket_emits_heartbeats_on_the_wire() {
                 let value: Value = serde_json::from_str(&text).unwrap();
                 match value["type"].as_str() {
                     Some("heartbeat") => hearts += 1,
-                    Some("status") if value["snapshot"]["status"]["volume"] == 42 => {
+                    Some("status")
+                        if value["snapshot"]["status"]["volume"] == 42
+                            && value["fresh"] == Value::Bool(true) =>
+                    {
                         saw_fresh_status = true;
                     }
                     _ => {}

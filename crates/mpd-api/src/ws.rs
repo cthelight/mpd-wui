@@ -79,12 +79,20 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // MPD never having served (down since startup) there is nothing honest
     // to push, and the loop delivers a fresh snapshot on the first MPD
     // event anyway.
-    let initial =
+    //
+    // `fresh` records which of the two the frame carries: only a fresh one
+    // is end-to-end proof that MPD answered (the fetch runs over the command
+    // connection — the very channel the frontend's probe measures), and the
+    // frontend's outage banner clears itself on that evidence alone. A
+    // cached fallback proves nothing about MPD and must not clear it, hence
+    // the flag (see `proofCount` in `web/js/app.js`).
+    let (initial, initial_fresh) =
         match tokio::time::timeout(FIRST_SNAPSHOT_TIMEOUT, state.client.fresh_snapshot()).await {
-            Ok(Ok(snapshot)) => Some(snapshot),
-            Ok(Err(_)) | Err(_) => state.client.snapshot(),
+            Ok(Ok(snapshot)) => (Some(snapshot), true),
+            Ok(Err(_)) | Err(_) => (state.client.snapshot(), false),
         };
-    if let Some(message) = initial.and_then(|s| encode_snapshot(&s)) {
+    if let Some(snapshot) = initial {
+        let message = encode_snapshot(&snapshot, initial_fresh);
         if send(&mut socket, message).await.is_err() {
             return;
         }
@@ -157,19 +165,23 @@ async fn send_frame(socket: &mut WebSocket, frame: Message) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
-pub fn encode_snapshot(snapshot: &Snapshot) -> Option<serde_json::Value> {
-    Some(json!({
+/// Encode a `status` frame. `fresh` records whether the snapshot was just
+/// fetched from MPD: every event-driven frame is (the broadcast only happens
+/// after a successful fetch — `MpdClient::refresh`, the session-establishment
+/// prime, and the idle loop's change handling), while the initial frame may
+/// fall back to the cache (see [`handle_socket`]). The frontend keys its
+/// outage-banner proof off this flag.
+pub fn encode_snapshot(snapshot: &Snapshot, fresh: bool) -> serde_json::Value {
+    json!({
         "type": "status",
         "snapshot": snapshot,
-    }))
+        "fresh": fresh,
+    })
 }
 
 pub fn encode_event(event: &MpdEvent) -> Option<serde_json::Value> {
     match event {
-        MpdEvent::Snapshot(snapshot) => Some(json!({
-            "type": "status",
-            "snapshot": **snapshot,
-        })),
+        MpdEvent::Snapshot(snapshot) => Some(encode_snapshot(snapshot, true)),
         MpdEvent::DatabaseChanged => Some(json!({ "type": "database-changed" })),
         MpdEvent::Disconnected => Some(json!({ "type": "disconnected" })),
         MpdEvent::Reconnected => Some(json!({ "type": "reconnected" })),
@@ -199,12 +211,20 @@ mod tests {
             },
             song: None,
         };
-        let value = encode_snapshot(&snapshot).expect("value");
+        let value = encode_snapshot(&snapshot, true);
         assert_eq!(value["type"], "status");
         assert_eq!(value["snapshot"]["status"]["state"], "play");
+        assert_eq!(value["fresh"], true);
+
+        // The cached-fallback initial frame must be marked stale: the
+        // frontend's outage banner must not let it clear itself.
+        assert_eq!(encode_snapshot(&snapshot, false)["fresh"], false);
 
         let value = encode_event(&MpdEvent::Snapshot(Box::new(snapshot))).expect("value");
         assert_eq!(value["type"], "status");
+        // Event-driven frames are always fresh: the broadcast only happens
+        // after a successful fetch from MPD.
+        assert_eq!(value["fresh"], true);
 
         assert_eq!(
             encode_event(&MpdEvent::DatabaseChanged).unwrap()["type"],
