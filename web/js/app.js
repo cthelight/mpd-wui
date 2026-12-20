@@ -543,11 +543,14 @@ setInterval(() => {
 
 // Back to the foreground (phone unlocked, tab refocused): the link may have
 // died while the page was frozen, so check now instead of waiting out the
-// next watchdog tick. Three cases:
+// next watchdog tick. Four cases:
 //
 // - Mid-backoff when the page froze: dial now; the delay only ever spaced out
 //   retries against a server we could not reach, and something just proved we
 //   can.
+// - CONNECTING with an outstayed handshake: replace it. The watchdog that
+//   caps stalled handshakes is blind while hidden, so a dial started before
+//   the lock can hang for the whole lock (see the handler below).
 // - OPEN with a stale beat (see RESUME_STALE_MS): replace the socket. The
 //   watchdog's 120s threshold would leave a socket that died during a short
 //   lock looking alive for up to two minutes.
@@ -561,7 +564,16 @@ document.addEventListener("visibilitychange", () => {
     retryNow();
     return;
   }
-  if (ws.readyState !== WebSocket.OPEN) return; // CONNECTING: the watchdog's handshake cap owns it
+  if (ws.readyState !== WebSocket.OPEN) {
+    // CONNECTING. A handshake can stall while the page is hidden — the
+    // watchdog that caps it returns early when hidden — so a dial started
+    // moments before the lock can hang for the whole lock. If this one has
+    // already outstayed its cap, replace it now instead of waiting for the
+    // next watchdog tick and whatever backoff delay follows it; a young
+    // handshake may still complete, and the (now visible) watchdog caps it.
+    if (performance.now() - wsOpenedAt > CONNECT_TIMEOUT_MS) reconnectNow();
+    return;
+  }
   if (connectionStale(RESUME_STALE_MS)) reconnectNow();
   else probeMpd();
 });
