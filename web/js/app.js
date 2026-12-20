@@ -1,5 +1,5 @@
 // mpd-wui app entry: mounts views, wires the WebSocket status stream.
-import { get, post, setNetworkErrorHook } from "./api.js";
+import { get, post, setNetworkErrorHook, describeError } from "./api.js";
 import { config } from "./config.js";
 import { mountNowPlaying, renderMiniPlayer } from "./nowplaying.js";
 import { mountQueue } from "./queue.js";
@@ -9,7 +9,7 @@ import { defaultLibraryRoute, parseRoute, routeToHash } from "./router.js";
 import { toast } from "./util.js";
 
 function fail(err) {
-  toast(err?.message || String(err));
+  toast(describeError(err));
 }
 
 const state = {
@@ -115,16 +115,10 @@ async function doProbeMpd() {
     setMpd(true);
     return true;
   } catch (err) {
-    const message =
-      err?.name === "AbortError"
-        ? "MPD may be unreachable (timed out)"
-        : err instanceof TypeError
-          ? "Can't reach the server"
-          : err?.message || String(err);
     // Push the next re-probe one rung out *before* setMpd, so the schedule it
     // creates uses the doubled delay: 2s, 4s, 8s, … up to the cap.
     reprobeDelayMs = Math.min(reprobeDelayMs * 2, REPROBE_MAX_MS);
-    setMpd(false, message);
+    setMpd(false, describeError(err));
     return false;
   } finally {
     clearTimeout(timer);
@@ -143,14 +137,28 @@ function setPending(delta) {
 function send(path, body) {
   setPending(1);
   post(path, body)
-    .catch(fail)
+    .catch((err) => {
+      fail(err);
+      // The command did not land — and the UI may be showing a state MPD
+      // never applied or never confirmed: a tap can race the wake, with the
+      // snapshot predating the lock (playPause decides play-vs-pause from
+      // it). Re-sync so the next tap decides against the truth, the same
+      // contract the optimistic actions below keep.
+      get("/status").then(setSnapshot).catch(() => {});
+    })
     .finally(() => setPending(-1));
 }
 
 const actions = {
   playPause() {
     const status = state.snapshot?.status;
-    if (!status) return;
+    if (!status) {
+      // No snapshot yet (first load during an outage): the transport buttons
+      // are visible from the start, so a silent no-op reads as a broken
+      // control. Say what is happening instead.
+      toast("Still connecting to MPD — try again in a moment");
+      return;
+    }
     if (status.state === "play") send("/pause", { state: true });
     else send("/play", {});
   },

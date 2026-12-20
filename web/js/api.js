@@ -19,6 +19,15 @@ function noteNetworkError(err) {
   if (err instanceof TypeError) networkErrorHook?.(err);
 }
 
+// One wording for transport failures, shared by the outage banner, command
+// toasts and view error panes: the same network condition should read the
+// same everywhere. HTTP errors keep their status-prefixed message.
+export function describeError(err) {
+  if (err?.name === "AbortError") return "MPD may be unreachable (timed out)";
+  if (err instanceof TypeError) return "Can't reach the server";
+  return err?.message || String(err);
+}
+
 async function errorFromResponse(res) {
   let detail = res.statusText;
   try {
@@ -40,13 +49,25 @@ export async function get(path, params, signal) {
     res = await fetch(url, signal ? { signal } : undefined);
   } catch (err) {
     noteNetworkError(err);
+    // Humanize the network-level failure at the source: the raw TypeError
+    // message ("Failed to fetch") is never useful to a user, and every caller
+    // — banner, toast, error pane — should read the same. Aborts pass through
+    // unchanged: callers that own the signal (search cancellation, the probe)
+    // key off its error type, and HTTP errors have their own message below.
+    if (err instanceof TypeError) throw new Error(describeError(err));
     throw err;
   }
   if (!res.ok) throw await errorFromResponse(res);
   return res.json();
 }
 
-const POST_TIMEOUT_MS = 20000;
+// Commands are small MPD operations — on a healthy LAN they answer well under
+// a second. A POST still hanging at this deadline means the network is
+// half-open (the post-wake window) or MPD is wedged; in both cases the user
+// needs the transport controls back — they are disabled while a command is
+// pending — and an honest error fast. The server bounds MPD-side work with
+// its own (60s) command timeout independently.
+const POST_TIMEOUT_MS = 10_000;
 
 export async function post(path, body) {
   const controller = new AbortController();
@@ -62,9 +83,11 @@ export async function post(path, body) {
     if (res.status === 204 || res.status === 205) return {};
     return res.json().catch(() => ({}));
   } catch (err) {
-    if (err?.name === "AbortError") throw new Error("Request timed out — MPD may be unreachable");
     noteNetworkError(err);
-    throw err;
+    // Uniform wording for every failure mode (timeout, network, HTTP error);
+    // noteNetworkError saw the raw error above, so the hook still keys off
+    // its real type.
+    throw new Error(describeError(err));
   } finally {
     clearTimeout(timer);
   }
