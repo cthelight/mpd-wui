@@ -84,7 +84,12 @@ function setMpd(up, message) {
   // The dot is color-only, so carry the state in an accessible label (and a
   // tooltip) as well; the banner below announces the outage as a live region.
   const label = up ? "MPD connected" : `MPD unreachable${message ? `: ${message}` : ""}`;
-  bannerUp = up;
+  // `bannerUp` tracks the *banner* — showing ⇔ MPD believed down — so it is
+  // the negation of `up`. Inverting this once made the fresh-frame proof and
+  // re-probe branches fire on a *healthy* connection: every command's status
+  // frame re-synced all mounted views, reloading the visible list pane and
+  // jumping it back to the top — while a real outage got neither branch.
+  bannerUp = !up;
   if (connEl) {
     connEl.classList.toggle("up", up);
     connEl.setAttribute("aria-label", label);
