@@ -275,15 +275,100 @@ function navigate(route, replace = false) {
   return true;
 }
 
+// Reconnect cannot rely on `onclose` alone. When the phone locks — or the
+// network switches/half-drops — the TCP link can die *silently*: no close
+// frame is exchanged, and the browser keeps the socket object OPEN forever,
+// because this page never sends anything on it (the stream is server→client)
+// and protocol-level pings are answered below JavaScript. That used to leave
+// the app sitting on a dead socket after unlock — "permanently disconnected"
+// until a manual reload. Three mechanisms cover the gap:
+//
+// 1. The server sends an app-level `heartbeat` message every 30s (see
+//    crates/mpd-api/src/ws.rs), so link freshness is measurable in JS.
+// 2. A watchdog checks that freshness while the page is visible, and gives up
+//    on handshakes that never complete (network half-up after wake).
+// 3. `visibilitychange`/`online` run the same checks immediately when the
+//    page returns to the foreground or connectivity comes back.
+
 let wsAttempts = 0;
+let ws = null; // Current socket; null while disconnected and awaiting retry
+let wsGeneration = 0; // Bumped whenever a socket is abandoned; guards its handlers
+let lastBeat = 0; // When the server last sent anything (heartbeat or status)
+let wsOpenedAt = 0; // When the current socket was created (handshake timeout)
+let reconnectTimer = null;
+
+// The server beats every 30s (WS_PING_INTERVAL). 120s tolerates four missed
+// beats with margin for the server's 60s MPD command timeout, which can
+// delay the first push on a freshly upgraded connection.
+const HEARTBEAT_TIMEOUT_MS = 120_000;
+// A handshake that never completes means the network is half-up — common
+// right after a phone wakes from lock. Give up and back off rather than
+// waiting on the browser's own (much longer) TCP timeout.
+const CONNECT_TIMEOUT_MS = 15_000;
+const WATCHDOG_INTERVAL_MS = 10_000;
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  // Back off exponentially (750ms, 1.5s, 3s, ...) capped at 10s; a healthy
+  // open resets the counter.
+  const delay = Math.min(750 * 2 ** wsAttempts, 10000);
+  wsAttempts += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
+}
+
+// Detach a socket's handlers and close it. On a silently dead link the close
+// events may never arrive, so cleanup cannot wait for `onclose`.
+function abandon(socket) {
+  socket.onopen = null;
+  socket.onmessage = null;
+  socket.onclose = null;
+  socket.onerror = null;
+  try {
+    socket.close();
+  } catch {
+    // Already closed or closing — nothing to do.
+  }
+}
+
+// Replace the current socket immediately. Used when the link is known-dead
+// but silent (stale heartbeat): waiting for an `onclose` that may never come
+// is exactly what left the app disconnected. The generation bump makes any
+// late events from the old socket no-ops, so it cannot spawn a second
+// reconnect loop.
+function reconnectNow() {
+  wsGeneration += 1;
+  const stale = ws;
+  ws = null;
+  if (stale) abandon(stale);
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  // The previous link had been established, so this is not a retry storm:
+  // restart the backoff counter.
+  wsAttempts = 0;
+  connect();
+}
+
+function connectionStale() {
+  return Date.now() - lastBeat > HEARTBEAT_TIMEOUT_MS;
+}
 
 function connect() {
+  const generation = ++wsGeneration;
   const url = config.wsUrl(location.protocol, location.host);
-  const ws = new WebSocket(url);
-  let closed = false;
+  const socket = new WebSocket(url);
+  ws = socket;
+  lastBeat = Date.now();
+  wsOpenedAt = Date.now();
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (generation !== wsGeneration) return; // Abandoned; a newer socket owns state
     wsAttempts = 0;
+    lastBeat = Date.now();
     // The link is up, but the server may be pushing a stale snapshot while
     // MPD is down; probe to learn the real state. Skip the probe when we
     // already know MPD is reachable: the server's first message is a fresh
@@ -291,7 +376,11 @@ function connect() {
     // from then on.
     if (!mpdUp) probeMpd();
   };
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (generation !== wsGeneration) return; // Abandoned
+    // Any message proves the link is alive; `heartbeat` frames exist purely
+    // for this and carry no UI payload.
+    lastBeat = Date.now();
     let message;
     try {
       message = JSON.parse(event.data);
@@ -309,21 +398,57 @@ function connect() {
       mountedViews.forEach((view) => view.refresh?.());
     }
   };
-  ws.onclose = () => {
-    closed = true;
+  socket.onclose = () => {
+    if (generation !== wsGeneration) return; // Abandoned
+    ws = null;
     // The browser→server link dropped; MPD state is unknown until we reach
     // the server again (onopen probes).
     setMpd(false, "Lost connection to mpd-wui");
-    // Back off exponentially (750ms, 1.5s, 3s, ...) capped at 10s; a healthy
-    // open resets the counter.
-    const delay = Math.min(750 * 2 ** wsAttempts, 10000);
-    wsAttempts += 1;
-    setTimeout(connect, delay);
+    scheduleReconnect();
   };
-  ws.onerror = () => {
-    if (!closed) ws.close();
-  };
+  // No onerror handler: the spec always fires `close` after `error`, and
+  // onclose owns reconnection. (The old handler called close() to force that
+  // event; silently dead sockets are now handled explicitly instead.)
 }
+
+// Liveness watchdog: a socket that reports OPEN but has gone quiet is dead
+// (see the note above); replace it. Also abandon handshakes stalled on a
+// half-up network, which would otherwise hang until the browser's own TCP
+// timeout — minutes on mobile.
+setInterval(() => {
+  if (document.hidden || !ws) return; // Hidden pages get frozen anyway
+  if (ws.readyState === WebSocket.OPEN) {
+    if (connectionStale()) reconnectNow();
+  } else if (
+    ws.readyState === WebSocket.CONNECTING &&
+    Date.now() - wsOpenedAt > CONNECT_TIMEOUT_MS
+  ) {
+    abandon(ws);
+    ws = null;
+    scheduleReconnect();
+  }
+}, WATCHDOG_INTERVAL_MS);
+
+// Back to the foreground (phone unlocked, tab refocused): the link may have
+// died while the page was frozen, so check now instead of waiting out the
+// next watchdog tick.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (connectionStale()) reconnectNow();
+});
+
+// Connectivity just came back. A socket that stayed "open" across an outage
+// is almost certainly dead, so replace it; if we were mid-backoff, retry now
+// instead of sleeping out the delay.
+window.addEventListener("online", () => {
+  if (ws?.readyState === WebSocket.OPEN) {
+    reconnectNow();
+  } else if (!ws && reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    connect();
+  }
+});
 
 function loadInitial() {
   probeMpd();

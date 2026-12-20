@@ -18,6 +18,14 @@ use crate::AppState;
 /// ends the session and the frontend reconnects.
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// App-level liveness beat, sent on every ping tick alongside the protocol
+/// ping. Browsers answer `Message::Ping` with a pong below JavaScript, so page
+/// code never sees the ping — and a client whose TCP link died silently (phone
+/// locked, network switch) gets no `close` event from it either, leaving the
+/// socket object "open" forever. This text frame is the heartbeat the frontend
+/// watchdog measures link freshness against.
+const HEARTBEAT: &str = r#"{"type":"heartbeat"}"#;
+
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
@@ -71,6 +79,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
                     return;
                 }
+                if socket.send(Message::Text(HEARTBEAT.into())).await.is_err() {
+                    return;
+                }
             }
         }
     }
@@ -107,6 +118,14 @@ pub fn encode_event(event: &MpdEvent) -> Option<serde_json::Value> {
 mod tests {
     use super::*;
     use mpd_client::Status;
+
+    #[test]
+    fn heartbeat_is_typed_json() {
+        // The frontend watchdog keys its liveness check off this exact shape;
+        // a typo would silently strand clients on "stale" links.
+        let value: serde_json::Value = serde_json::from_str(HEARTBEAT).expect("valid JSON");
+        assert_eq!(value["type"], "heartbeat");
+    }
 
     #[test]
     fn encodes_snapshot_events() {
