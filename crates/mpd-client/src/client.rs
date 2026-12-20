@@ -697,7 +697,12 @@ async fn command_loop(
                 let _ = events.send(MpdEvent::Disconnected);
                 if established {
                     // The session was serving commands; a quick retry is the
-                    // right response, not an escalating backoff.
+                    // right response, not an escalating backoff. Reset the
+                    // escalation too (the idle loop resets on `Served` the
+                    // same way): otherwise a later outage — after hours of
+                    // healthy service — would start from the cap an earlier
+                    // outage escalated it to, not from the baseline.
+                    backoff = Duration::from_millis(250);
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
