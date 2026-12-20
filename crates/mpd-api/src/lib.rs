@@ -40,6 +40,10 @@ pub struct AppState {
     /// other request's songs. One lock makes every sequence atomic with
     /// respect to the others.
     pub queue_seq: Arc<tokio::sync::Mutex<()>>,
+    /// Interval between WebSocket liveness ticks (protocol ping + app-level
+    /// heartbeat). A field so tests can shorten the tick to observe the
+    /// heartbeat on the wire; production uses the default.
+    pub ws_ping_interval: Duration,
 }
 
 impl AppState {
@@ -49,6 +53,7 @@ impl AppState {
             cache: Arc::new(Cache::new()),
             library: Arc::new(LibraryStore::new(library_ttl)),
             queue_seq: Arc::new(tokio::sync::Mutex::new(())),
+            ws_ping_interval: ws::WS_PING_INTERVAL,
         }
     }
 }

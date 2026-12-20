@@ -12,11 +12,32 @@ use mpd_client::{MpdEvent, Snapshot};
 
 use crate::AppState;
 
-/// WebSocket keepalive. Proxies and NATs silently drop idle connections; a
-/// periodic ping (the browser answers with a pong, which the recv branch
-/// absorbs) keeps the link warm and surfaces dead peers — a failed ping send
-/// ends the session and the frontend reconnects.
-const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// WebSocket keepalive / liveness tick. Proxies and NATs silently drop idle
+/// connections; a periodic ping keeps the link warm. Each tick also sends
+/// the app-level [`HEARTBEAT`] and counts as an unanswered probe until a
+/// pong arrives (see [`MAX_MISSED_PONGS`]). A field on [`crate::AppState`]
+/// so tests can shorten the tick; production uses this default.
+pub(crate) const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many consecutive unanswered ticks a peer may accumulate before the
+/// handler reclaims itself.
+///
+/// When a client dies silently (the scenario the heartbeat exists for), the
+/// server learns of it only through TCP: ping/heartbeat writes succeed into
+/// the kernel buffer, and retransmissions fail only after the default
+/// `tcp_retries2` timeout — ~15 minutes, pinning a handler task and its
+/// broadcast receiver the whole time. Browsers answer protocol pings with
+/// pongs below JavaScript, and RFC 6455 obliges any conforming endpoint to
+/// do so; this channel is one-way (server→client), so a pong is the only
+/// traffic expected from the client. Three consecutive silent ticks
+/// (~90 s at the default interval) therefore mean the peer is gone or
+/// unreachable, and closing it reclaims the handler ~10x faster than TCP.
+///
+/// This complements — does not replace — the client-side watchdog: a peer
+/// whose *downlink* died but whose uplink still works keeps ponging, so the
+/// handler stays; the client replaces its own socket once heartbeats go
+/// stale.
+const MAX_MISSED_PONGS: u32 = 3;
 
 /// App-level liveness beat, sent on every ping tick alongside the protocol
 /// ping. Browsers answer `Message::Ping` with a pong below JavaScript, so page
@@ -69,9 +90,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         }
     }
 
-    let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+    let mut ping = tokio::time::interval(state.ws_ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // skip the interval's immediate first tick
+
+    // Consecutive liveness ticks without a pong from the peer; see
+    // `MAX_MISSED_PONGS` for why a silent peer is reclaimed rather than
+    // left to the kernel's ~15-minute retransmit timeout.
+    let mut missed_pongs = 0u32;
 
     loop {
         tokio::select! {
@@ -93,10 +119,19 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         return;
                     }
                 }
+                // A pong proves the peer's link is alive in both directions:
+                // clear the reclamation budget.
+                Some(Ok(Message::Pong(_))) => {
+                    missed_pongs = 0;
+                }
                 Some(Ok(_)) => {}
                 Some(Err(_)) => return,
             },
             _ = ping.tick() => {
+                missed_pongs += 1;
+                if missed_pongs >= MAX_MISSED_PONGS {
+                    return;
+                }
                 if send_frame(&mut socket, Message::Ping(Bytes::new())).await.is_err() {
                     return;
                 }
