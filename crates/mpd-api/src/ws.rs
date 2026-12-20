@@ -53,13 +53,17 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // during playback), which made the first WS message revert the UI
     // to an older state right after a fresh `GET /status` painted it.
     // Bounded by `FIRST_SNAPSHOT_TIMEOUT`: a wedged MPD must not leave the
-    // new connection blank (and heartbeat-less) for up to a minute.
+    // new connection blank (and heartbeat-less) for up to a minute. On
+    // failure, fall back to the cached snapshot only if one exists — with
+    // MPD never having served (down since startup) there is nothing honest
+    // to push, and the loop delivers a fresh snapshot on the first MPD
+    // event anyway.
     let initial =
         match tokio::time::timeout(FIRST_SNAPSHOT_TIMEOUT, state.client.fresh_snapshot()).await {
-            Ok(Ok(snapshot)) => snapshot,
+            Ok(Ok(snapshot)) => Some(snapshot),
             Ok(Err(_)) | Err(_) => state.client.snapshot(),
         };
-    if let Some(message) = encode_snapshot(&initial) {
+    if let Some(message) = initial.and_then(|s| encode_snapshot(&s)) {
         if send(&mut socket, message).await.is_err() {
             return;
         }

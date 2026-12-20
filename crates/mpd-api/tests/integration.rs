@@ -511,14 +511,14 @@ async fn options_change_pushes_snapshot_without_idle_notification() {
     // Wait until the command connection has primed its snapshot (the
     // distinctive volume marks that), so the stream state is deterministic.
     for _ in 0..200 {
-        if state.client.snapshot().status.volume == 42 {
+        if state.client.snapshot().is_some_and(|s| s.status.volume == 42) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
-        state.client.snapshot().status.volume,
-        42,
+        state.client.snapshot().map(|s| s.status.volume),
+        Some(42),
         "client must connect"
     );
 

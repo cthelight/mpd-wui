@@ -150,7 +150,10 @@ fn with_keepalive(stream: TcpStream) -> tokio::io::Result<TcpStream> {
 pub struct MpdClient {
     config: MpdConfig,
     cmd_tx: mpsc::Sender<Request>,
-    snap_rx: watch::Receiver<Snapshot>,
+    /// The last real snapshot, or `None` until the server has served one —
+    /// a `Snapshot::default()` seed would be indistinguishable from a real
+    /// "stopped, volume 0" state and could be pushed to clients as fact.
+    snap_rx: watch::Receiver<Option<Snapshot>>,
     events: broadcast::Sender<MpdEvent>,
     caps: Arc<RwLock<Capabilities>>,
 }
@@ -159,7 +162,7 @@ impl MpdClient {
     /// Connect and spawn the command + idle background tasks.
     pub async fn connect(config: MpdConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
-        let (snap_tx, snap_rx) = watch::channel(Snapshot::default());
+        let (snap_tx, snap_rx) = watch::channel(None);
         let events = broadcast::channel(128).0;
         let caps = Arc::new(RwLock::new(Capabilities::default()));
 
@@ -614,7 +617,10 @@ impl MpdClient {
 
     // -- observers ----------------------------------------------------------
 
-    pub fn snapshot(&self) -> Snapshot {
+    /// The last snapshot the server served, or `None` when it never has
+    /// (MPD unreachable since startup). Stale between `changed:` events —
+    /// see [`Self::fresh_snapshot`] for a live read.
+    pub fn snapshot(&self) -> Option<Snapshot> {
         self.snap_rx.borrow().clone()
     }
 
@@ -681,7 +687,7 @@ async fn command_loop(
     config: MpdConfig,
     mut rx: mpsc::Receiver<Request>,
     events: broadcast::Sender<MpdEvent>,
-    snap: watch::Sender<Snapshot>,
+    snap: watch::Sender<Option<Snapshot>>,
     caps: Arc<RwLock<Capabilities>>,
 ) {
     let mut backoff = Duration::from_millis(250);
@@ -717,7 +723,7 @@ async fn run_command_session(
     config: &MpdConfig,
     rx: &mut mpsc::Receiver<Request>,
     events: &broadcast::Sender<MpdEvent>,
-    snap: &watch::Sender<Snapshot>,
+    snap: &watch::Sender<Option<Snapshot>>,
     caps: &Arc<RwLock<Capabilities>>,
 ) -> SessionOutcome {
     // False until the handshake succeeds; see `SessionOutcome::Lost`.
@@ -844,7 +850,7 @@ async fn run_command_session(
         let status = parse_status(&parse_text(&sr));
         let song = parse_currentsong(&parse_text(&cr));
         let s = Snapshot { status, song };
-        let _ = snap.send(s.clone());
+        let _ = snap.send(Some(s.clone()));
         let _ = events.send(MpdEvent::Snapshot(Box::new(s)));
     }
 
@@ -1015,7 +1021,7 @@ async fn idle_loop(
     config: MpdConfig,
     cmd_tx: mpsc::Sender<Request>,
     events: broadcast::Sender<MpdEvent>,
-    snap: watch::Sender<Snapshot>,
+    snap: watch::Sender<Option<Snapshot>>,
 ) {
     let mut backoff = Duration::from_millis(250);
     loop {
@@ -1038,7 +1044,7 @@ async fn idle_session(
     config: &MpdConfig,
     cmd_tx: &mpsc::Sender<Request>,
     events: &broadcast::Sender<MpdEvent>,
-    snap: &watch::Sender<Snapshot>,
+    snap: &watch::Sender<Option<Snapshot>>,
 ) -> IdleOutcome {
     // Same bounded-establishment contract as the command session (see
     // `run_command_session`): a server that accepts but never answers must
@@ -1129,7 +1135,7 @@ async fn handle_change(
     kind: &str,
     cmd_tx: &mpsc::Sender<Request>,
     events: &broadcast::Sender<MpdEvent>,
-    snap: &watch::Sender<Snapshot>,
+    snap: &watch::Sender<Option<Snapshot>>,
     timeout: Duration,
 ) {
     let kind = kind.trim();
@@ -1144,7 +1150,7 @@ async fn handle_change(
     match kind {
         "database" | "player" | "playlist" | "options" | "mixer" | "output" | "partition" => {
             if let Some(s) = fetch_snapshot(cmd_tx, timeout).await {
-                let _ = snap.send(s.clone());
+                let _ = snap.send(Some(s.clone()));
                 let _ = events.send(MpdEvent::Snapshot(Box::new(s)));
             }
         }
