@@ -49,6 +49,11 @@ pub struct MockState {
     /// Emulate MPD's `connection_timeout`: close connections that send no
     /// data within this window. None disables the behavior.
     pub connection_timeout: Option<std::time::Duration>,
+    /// Accept connections but never send the greeting, emulating a wedged
+    /// server: MPD is single-threaded, and a stuck event loop still lets the
+    /// kernel complete TCP handshakes. Exercises the client's establishment
+    /// deadlines and its retry-until-recovery behavior.
+    pub silent_accept: bool,
     /// Next song `Id` to assign to items added to the playlist.
     pub next_id: u32,
     /// Commands to answer with an `ACK` failure, to exercise error paths.
@@ -93,6 +98,7 @@ impl Default for MockState {
             not_commands: Vec::new(),
             password: None,
             connection_timeout: None,
+            silent_accept: false,
             next_id: 0,
             fail_commands: Vec::new(),
             stall_commands: Vec::new(),
@@ -229,6 +235,12 @@ impl MockMpd {
         self.state.lock().await.stall_commands = cmds;
     }
 
+    /// Flip the "accepts but never greets" emulation at runtime, so a test
+    /// can wedge the server and then let it recover.
+    pub async fn set_silent_accept(&self, silent: bool) {
+        self.state.lock().await.silent_accept = silent;
+    }
+
     /// Delay replies to `command` (e.g. `"search"`) by `ms` milliseconds.
     pub async fn set_command_delay(&self, command: &str, ms: u64) {
         self.state
@@ -302,10 +314,17 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>) {
     let st = state.lock().await;
     let idle_timeout = st.connection_timeout;
     let chunk = st.write_chunk_size;
+    let silent = st.silent_accept;
     drop(st);
 
-    let _ = write_all_chunked(&mut w, b"OK MPD 0.23.0\n", chunk).await;
-    let _ = w.flush().await;
+    // A wedged server: the kernel completed the handshake (the client's
+    // `connect` succeeded) but no greeting ever arrives. The read loop below
+    // still runs, so the connection ends cleanly when the client's
+    // establishment deadline expires and it hangs up.
+    if !silent {
+        let _ = write_all_chunked(&mut w, b"OK MPD 0.23.0\n", chunk).await;
+        let _ = w.flush().await;
+    }
 
     let mut line = String::new();
     loop {

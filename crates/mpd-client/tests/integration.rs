@@ -467,6 +467,58 @@ async fn command_connection_without_keepalive_is_reaped_and_recovers() {
 }
 
 #[tokio::test]
+async fn wedged_server_is_retried_and_recovers() {
+    // A server that completes the TCP handshake but never greets (a wedged
+    // MPD event loop still lets the kernel accept) must not wedge the
+    // client: each attempt is bounded by `establish_timeout`, the reconnect
+    // loop keeps trying, and recovery follows as soon as it greets again.
+    let server = MockMpd::start(MockState {
+        silent_accept: true,
+        status: fields(&[("state", "play"), ("volume", "42")]),
+        ..Default::default()
+    })
+    .await;
+
+    let mut config = config_for(server.port());
+    config.establish_timeout = Duration::from_millis(150);
+    let client = MpdClient::connect(config).await;
+    let mut rx = client.events();
+
+    // While wedged, every attempt must fail fast and be retried. Before
+    // establishment was bounded, the first greeting read hung forever and
+    // not a single Disconnected event was emitted.
+    let mut attempts = 0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Ok(MpdEvent::Disconnected)) = timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            attempts += 1;
+        }
+    }
+    assert!(
+        attempts >= 2,
+        "wedged server must be retried with bounded attempts, saw {attempts}"
+    );
+
+    // Un-wedge the server: the next attempt must succeed and serve commands.
+    server.set_silent_accept(false).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut volume = None;
+    while Instant::now() < deadline && volume.is_none() {
+        if let Ok(st) = client.status().await {
+            volume = Some(st.volume);
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert_eq!(
+        volume,
+        Some(42),
+        "client must recover once the server greets"
+    );
+}
+
+#[tokio::test]
 async fn queue_commands_succeed() {
     let server = MockMpd::start(MockState {
         search: vec![

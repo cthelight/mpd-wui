@@ -23,8 +23,23 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// code never sees the ping — and a client whose TCP link died silently (phone
 /// locked, network switch) gets no `close` event from it either, leaving the
 /// socket object "open" forever. This text frame is the heartbeat the frontend
-/// watchdog measures link freshness against.
+/// watchdog measures link freshness against (see `HEARTBEAT_TIMEOUT_MS` in
+/// `web/js/app.js`).
 const HEARTBEAT: &str = r#"{"type":"heartbeat"}"#;
+
+/// Deadline for the first snapshot a new connection receives. `fresh_snapshot`
+/// runs two MPD commands and each may take the full command timeout (60s) on a
+/// wedged server — and the heartbeat loop only starts after this fetch, so an
+/// unbounded one would leave new clients on a blank, heartbeat-less connection
+/// for up to a minute. The cached snapshot may be stale, but it beats nothing:
+/// the loop delivers a fresh one on the next MPD event.
+const FIRST_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline for a single frame write. A browser that stopped reading (a
+/// suspended client whose TCP is still up) applies backpressure, and without
+/// this a `send` blocks forever, pinning the handler task and its broadcast
+/// receiver. Thirty seconds is generous for any healthy client.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -37,11 +52,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // `snapshot()` is stale between `changed:` events (e.g. `elapsed`
     // during playback), which made the first WS message revert the UI
     // to an older state right after a fresh `GET /status` painted it.
-    let initial = state
-        .client
-        .fresh_snapshot()
-        .await
-        .unwrap_or_else(|_| state.client.snapshot());
+    // Bounded by `FIRST_SNAPSHOT_TIMEOUT`: a wedged MPD must not leave the
+    // new connection blank (and heartbeat-less) for up to a minute.
+    let initial =
+        match tokio::time::timeout(FIRST_SNAPSHOT_TIMEOUT, state.client.fresh_snapshot()).await {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(_)) | Err(_) => state.client.snapshot(),
+        };
     if let Some(message) = encode_snapshot(&initial) {
         if send(&mut socket, message).await.is_err() {
             return;
@@ -68,7 +85,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Close(_))) | None => return,
                 Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
+                    if send_frame(&mut socket, Message::Pong(payload)).await.is_err() {
                         return;
                     }
                 }
@@ -76,10 +93,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 Some(Err(_)) => return,
             },
             _ = ping.tick() => {
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                if send_frame(&mut socket, Message::Ping(Bytes::new())).await.is_err() {
                     return;
                 }
-                if socket.send(Message::Text(HEARTBEAT.into())).await.is_err() {
+                if send_frame(&mut socket, Message::Text(HEARTBEAT.into())).await.is_err() {
                     return;
                 }
             }
@@ -88,9 +105,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
 }
 
 async fn send(socket: &mut WebSocket, value: serde_json::Value) -> Result<(), ()> {
-    socket
-        .send(Message::Text(value.to_string().into()))
+    send_frame(socket, Message::Text(value.to_string().into())).await
+}
+
+/// Send one frame under [`SEND_TIMEOUT`]; a timeout (or write error) ends the
+/// session — the client reconnects — rather than pinning the task on a
+/// stalled peer.
+async fn send_frame(socket: &mut WebSocket, frame: Message) -> Result<(), ()> {
+    tokio::time::timeout(SEND_TIMEOUT, socket.send(frame))
         .await
+        .map_err(|_| ())?
         .map_err(|_| ())
 }
 

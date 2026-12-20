@@ -46,6 +46,12 @@ pub struct MpdConfig {
     /// hung. A wedged MPD (e.g. stuck in a long database scan) must not
     /// leave the user's request pending forever.
     pub command_timeout: Duration,
+    /// Deadline for each step of establishing a persistent connection: TCP
+    /// connect, MPD greeting and password handshake. A server that accepts
+    /// but never answers — MPD is single-threaded, and a wedged event loop
+    /// still lets the kernel complete TCP handshakes — must not wedge the
+    /// reconnect loops on a read that never completes.
+    pub establish_timeout: Duration,
 }
 
 impl MpdConfig {
@@ -56,6 +62,7 @@ impl MpdConfig {
             password,
             keepalive: Duration::from_secs(30),
             command_timeout: Duration::from_secs(60),
+            establish_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -101,6 +108,40 @@ fn ensure_protocol_safe(value: &str) -> anyhow::Result<()> {
         }));
     }
     Ok(())
+}
+
+/// TCP keepalive probe schedule for MPD connections.
+///
+/// Both persistent connections are silent for long stretches between
+/// exchanges (the idle one indefinitely), so a silently partitioned peer —
+/// host suspend, router/NAT blackhole, a remote MPD vanishing — produces no
+/// retransmissions that could fail: reads block forever and the reconnect
+/// loops never run. Kernel keepalive probes turn that silence into a socket
+/// error within ~`IDLE + RETRIES * INTERVAL` seconds. Linux defaults (first
+/// probe after two hours, then 9 probes at 75s) are far too slow here.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const KEEPALIVE_RETRIES: u32 = 3;
+
+/// Enable aggressive TCP keepalive on a freshly connected MPD stream.
+///
+/// tokio exposes no keepalive API, so the stream takes a short round trip
+/// through std and socket2 to set the options; the raw fd — and its
+/// nonblocking flag, which tokio requires — survives the trip. Failure here
+/// is fatal to the connection: callers treat it like a connect error and
+/// retry, rather than serving on a link they cannot vouch for.
+fn with_keepalive(stream: TcpStream) -> tokio::io::Result<TcpStream> {
+    let params = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    let std_stream = stream.into_std()?;
+    let socket = socket2::Socket::from(std_stream);
+    socket.set_keepalive(true)?;
+    socket.set_tcp_keepalive(&params)?;
+    let std_stream = std::net::TcpStream::from(socket);
+    std_stream.set_nonblocking(true)?;
+    TcpStream::from_std(std_stream)
 }
 
 /// Handle to a running MPD client. Cheap to clone the pieces out of; the
@@ -676,7 +717,30 @@ async fn run_command_session(
 ) -> SessionOutcome {
     // False until the handshake succeeds; see `SessionOutcome::Lost`.
     let mut established = false;
-    let stream = match TcpStream::connect((config.host.as_str(), config.port)).await {
+    // Every establishment step is bounded (see `MpdConfig::establish_timeout`):
+    // a server that accepts but never answers must not wedge the reconnect
+    // loop on a read that never completes.
+    let stream = match tokio::time::timeout(
+        config.establish_timeout,
+        TcpStream::connect((config.host.as_str(), config.port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return SessionOutcome::Lost {
+                error: e.to_string(),
+                established,
+            };
+        }
+        Err(_) => {
+            return SessionOutcome::Lost {
+                error: format!("connect timed out after {:?}", config.establish_timeout),
+                established,
+            };
+        }
+    };
+    let stream = match with_keepalive(stream) {
         Ok(s) => s,
         Err(e) => {
             return SessionOutcome::Lost {
@@ -690,35 +754,49 @@ async fn run_command_session(
     let mut reader = BufReader::new(r);
     let mut writer = w;
 
+    // `Ok(0)` is EOF, not a greeting: an empty one must fail the session
+    // rather than continue with a version-less "OK MPD".
     let mut greeting = String::new();
-    if reader.read_line(&mut greeting).await.is_err() {
-        return SessionOutcome::Lost {
-            error: "no greeting".into(),
-            established,
-        };
+    match tokio::time::timeout(config.establish_timeout, reader.read_line(&mut greeting)).await {
+        Ok(Ok(n)) if n > 0 => {}
+        _ => {
+            return SessionOutcome::Lost {
+                error: "no greeting".into(),
+                established,
+            };
+        }
     }
     let version = greeting.split_whitespace().last().unwrap_or("").to_string();
 
     if let Some(pw) = &config.password {
         let line = format!("password {}\n", quote_arg(pw));
-        if writer.write_all(line.as_bytes()).await.is_err() {
+        if within(config.establish_timeout, writer.write_all(line.as_bytes()))
+            .await
+            .is_none()
+        {
             return SessionOutcome::Lost {
                 error: "write password".into(),
                 established,
             };
         }
-        if writer.flush().await.is_err() {
+        if within(config.establish_timeout, writer.flush())
+            .await
+            .is_none()
+        {
             return SessionOutcome::Lost {
                 error: "flush".into(),
                 established,
             };
         }
         let mut resp = String::new();
-        if reader.read_line(&mut resp).await.is_err() {
-            return SessionOutcome::Lost {
-                error: "read auth response".into(),
-                established,
-            };
+        match tokio::time::timeout(config.establish_timeout, reader.read_line(&mut resp)).await {
+            Ok(Ok(n)) if n > 0 => {}
+            _ => {
+                return SessionOutcome::Lost {
+                    error: "read auth response".into(),
+                    established,
+                };
+            }
         }
         if !resp.trim().starts_with("OK") {
             return SessionOutcome::Lost {
@@ -844,7 +922,8 @@ where
 
 /// Run an I/O operation under a deadline, collapsing both timeouts and I/O
 /// errors into `None`. Used by the album-art path, where every failure has
-/// the same verdict: "no art".
+/// the same verdict ("no art"), and by the persistent sessions' establishment
+/// reads, where `None` means "this attempt failed; retry with backoff".
 async fn within<T>(
     dur: Duration,
     op: impl std::future::Future<Output = std::io::Result<T>>,
@@ -946,7 +1025,19 @@ async fn idle_session(
     events: &broadcast::Sender<MpdEvent>,
     snap: &watch::Sender<Snapshot>,
 ) -> IdleOutcome {
-    let stream = match TcpStream::connect((config.host.as_str(), config.port)).await {
+    // Same bounded-establishment contract as the command session (see
+    // `run_command_session`): a server that accepts but never answers must
+    // not wedge this loop's reconnect machinery either.
+    let stream = match tokio::time::timeout(
+        config.establish_timeout,
+        TcpStream::connect((config.host.as_str(), config.port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        _ => return IdleOutcome::NotEstablished,
+    };
+    let stream = match with_keepalive(stream) {
         Ok(s) => s,
         Err(_) => return IdleOutcome::NotEstablished,
     };
@@ -955,17 +1046,23 @@ async fn idle_session(
     let mut reader = BufReader::new(r);
 
     let mut greeting = String::new();
-    if reader.read_line(&mut greeting).await.is_err() || !greeting.trim().starts_with("OK") {
-        return IdleOutcome::NotEstablished;
+    match tokio::time::timeout(config.establish_timeout, reader.read_line(&mut greeting)).await {
+        Ok(Ok(n)) if n > 0 && greeting.trim().starts_with("OK") => {}
+        _ => return IdleOutcome::NotEstablished,
     }
     if let Some(pw) = &config.password {
         let line = format!("password {}\n", quote_arg(pw));
-        if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+        if within(config.establish_timeout, w.write_all(line.as_bytes()))
+            .await
+            .is_none()
+            || within(config.establish_timeout, w.flush()).await.is_none()
+        {
             return IdleOutcome::NotEstablished;
         }
         let mut resp = String::new();
-        if reader.read_line(&mut resp).await.is_err() || !resp.trim().starts_with("OK") {
-            return IdleOutcome::NotEstablished;
+        match tokio::time::timeout(config.establish_timeout, reader.read_line(&mut resp)).await {
+            Ok(Ok(n)) if n > 0 && resp.trim().starts_with("OK") => {}
+            _ => return IdleOutcome::NotEstablished,
         }
     }
 
