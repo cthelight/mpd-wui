@@ -1,6 +1,24 @@
 // Thin client for the /api surface.
 import { config } from "./config.js";
 
+// Hook for the app layer: called when a request fails at the network level —
+// fetch rejected before any HTTP response exists (server unreachable, link
+// broken) — as distinct from an HTTP error status or an aborted request. Such
+// a failure says as much about the WebSocket (same origin, same path) as it
+// does about this request, so app.js uses it to reclaim a socket that still
+// reports OPEN. See `setNetworkErrorHook`.
+let networkErrorHook = null;
+export function setNetworkErrorHook(fn) {
+  networkErrorHook = fn;
+}
+
+// fetch rejects with a TypeError when the network fails; HTTP error statuses
+// and aborts surface as other error types and deliberately do not count (a
+// wedged MPD that merely times out must not churn a healthy WebSocket).
+function noteNetworkError(err) {
+  if (err instanceof TypeError) networkErrorHook?.(err);
+}
+
 async function errorFromResponse(res) {
   let detail = res.statusText;
   try {
@@ -17,7 +35,13 @@ export async function get(path, params, signal) {
   for (const [k, v] of Object.entries(params || {})) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
   }
-  const res = await fetch(url, signal ? { signal } : undefined);
+  let res;
+  try {
+    res = await fetch(url, signal ? { signal } : undefined);
+  } catch (err) {
+    noteNetworkError(err);
+    throw err;
+  }
   if (!res.ok) throw await errorFromResponse(res);
   return res.json();
 }
@@ -39,6 +63,7 @@ export async function post(path, body) {
     return res.json().catch(() => ({}));
   } catch (err) {
     if (err?.name === "AbortError") throw new Error("Request timed out — MPD may be unreachable");
+    noteNetworkError(err);
     throw err;
   } finally {
     clearTimeout(timer);

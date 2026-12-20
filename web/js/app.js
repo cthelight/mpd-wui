@@ -1,5 +1,5 @@
 // mpd-wui app entry: mounts views, wires the WebSocket status stream.
-import { get, post } from "./api.js";
+import { get, post, setNetworkErrorHook } from "./api.js";
 import { config } from "./config.js";
 import { mountNowPlaying, renderMiniPlayer } from "./nowplaying.js";
 import { mountQueue } from "./queue.js";
@@ -32,6 +32,25 @@ const bannerMsg = document.querySelector("[data-banner-msg]");
 // can push a stale snapshot while MPD is down. The dot + banner surface the
 // MPD state; nothing caches it across a reconnect (see the onopen probe).
 
+// A probe can fail transiently — right after unlock the network is often
+// still re-associating — and nothing else would retry it: a connected socket
+// produces no new onopen, and Android frequently fires no `online` event when
+// Wi-Fi returns. Without a retry the banner would stick on a healthy server
+// until manual reload, reading as "reconnect failed" when it did not. While
+// the banner is up, re-probe on this cadence; a successful probe clears it,
+// and authoritative `disconnected`/`reconnected` notices still override in
+// between. Single-flighted, so a slow probe cannot stack up.
+const REPROBE_INTERVAL_MS = 30_000;
+let reprobeTimer = null;
+
+function scheduleReprobe() {
+  if (reprobeTimer) return;
+  reprobeTimer = setTimeout(() => {
+    reprobeTimer = null;
+    probeMpd();
+  }, REPROBE_INTERVAL_MS);
+}
+
 function setMpd(up, message) {
   // The dot is color-only, so carry the state in an accessible label (and a
   // tooltip) as well; the banner below announces the outage as a live region.
@@ -44,15 +63,22 @@ function setMpd(up, message) {
   if (!bannerEl) return;
   if (up) {
     bannerEl.hidden = true;
+    if (reprobeTimer) {
+      clearTimeout(reprobeTimer);
+      reprobeTimer = null;
+    }
   } else {
     bannerMsg.textContent = message || "MPD is unreachable";
     bannerEl.hidden = false;
+    scheduleReprobe();
   }
 }
 
 // `/status` queues behind a dead command connection for up to the server's
 // 60s command timeout, so bound the probe client-side to keep the banner
-// responsive. A successful probe doubles as a state refresh.
+// responsive. A successful probe doubles as a state refresh. The resolved
+// boolean tells the caller whether the server answered — on (re)connect, only
+// a successful probe should trigger a view re-sync (see `socket.onopen`).
 //
 // Single-flight: the initial probe (loadInitial) and the WebSocket's onopen
 // probe fire nearly simultaneously at startup; without this both would fetch
@@ -72,10 +98,12 @@ async function doProbeMpd() {
   try {
     setSnapshot(await get("/status", undefined, controller.signal));
     setMpd(true);
+    return true;
   } catch (err) {
     const message =
       err?.name === "AbortError" ? "MPD may be unreachable (timed out)" : err?.message || String(err);
     setMpd(false, message);
+    return false;
   } finally {
     clearTimeout(timer);
   }
@@ -279,14 +307,24 @@ function navigate(route, replace = false) {
 // because this page never sends anything on it (the stream is server→client)
 // and protocol-level pings are answered below JavaScript. That used to leave
 // the app sitting on a dead socket after unlock — "permanently disconnected"
-// until a manual reload. Three mechanisms cover the gap:
+// until a manual reload. Mechanisms covering the gap:
 //
 // 1. The server sends an app-level `heartbeat` message every 30s (see
 //    crates/mpd-api/src/ws.rs), so link freshness is measurable in JS.
 // 2. A watchdog checks that freshness while the page is visible, and gives up
 //    on handshakes that never complete (network half-up after wake).
 // 3. `visibilitychange`/`online` run the same checks immediately when the
-//    page returns to the foreground or connectivity comes back.
+//    page returns to the foreground or connectivity comes back; the resume
+//    path uses a much shorter staleness threshold than the watchdog, because
+//    after a lock of any length a dead socket must not keep the UI looking
+//    alive (see RESUME_STALE_MS below).
+// 4. Any network-level API failure reclaims the socket outright (see the
+//    `setNetworkErrorHook` registration below): the HTTP path and the
+//    WebSocket ride the same origin and path, so a failed fetch while the
+//    socket reports OPEN is proof the socket is a zombie.
+// 5. While the MPD banner is up, probes retry on a cadence, so a probe that
+//    failed during the network's re-association window cannot stick the
+//    banner on a healthy server (see `scheduleReprobe`).
 
 let wsAttempts = 0;
 let ws = null; // Current socket; null while disconnected and awaiting retry
@@ -308,6 +346,14 @@ const HEARTBEAT_TIMEOUT_MS = 120_000;
 // waiting on the browser's own (much longer) TCP timeout.
 const CONNECT_TIMEOUT_MS = 15_000;
 const WATCHDOG_INTERVAL_MS = 10_000;
+// Resume threshold: one missed 30s beat plus margin. The watchdog's 120s is
+// deliberately slow for a link observed mid-session, but far too slow after a
+// lock: a socket that died silently during a short lock would keep the UI
+// looking alive (green dot, interpolated progress) for up to two minutes. A
+// link that truly survived the freeze shows a recent beat — heartbeats
+// received while hidden are dispatched on resume — so anything older gets
+// replaced; one wasted handshake beats two minutes of dead UI.
+const RESUME_STALE_MS = 45_000;
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
@@ -319,6 +365,16 @@ function scheduleReconnect() {
     reconnectTimer = null;
     connect();
   }, delay);
+}
+
+// Skip a pending backoff delay and dial now. The delay exists to space out
+// retries against a dead server; something else just proved the network is
+// back (resume, `online`), so waiting it out only prolongs the outage view.
+function retryNow() {
+  if (!reconnectTimer) return;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  connect();
 }
 
 // Detach a socket's handlers and close it. On a silently dead link the close
@@ -355,14 +411,23 @@ function reconnectNow() {
   connect();
 }
 
-function connectionStale() {
-  return performance.now() - lastBeat > HEARTBEAT_TIMEOUT_MS;
+function connectionStale(timeoutMs) {
+  return performance.now() - lastBeat > timeoutMs;
 }
 
 function connect() {
   const generation = ++wsGeneration;
   const url = config.wsUrl(location.protocol, location.host);
-  const socket = new WebSocket(url);
+  let socket;
+  try {
+    socket = new WebSocket(url);
+  } catch {
+    // A synchronous construction failure must not kill the reconnect loop —
+    // a loop that dies here is "permanently disconnected until reload" again.
+    // Fall back to backoff; (rare — the URL is well-formed by construction).
+    scheduleReconnect();
+    return;
+  }
   ws = socket;
   lastBeat = performance.now();
   wsOpenedAt = performance.now();
@@ -376,7 +441,17 @@ function connect() {
     // while it was dead are lost and no cached value survives a reconnect.
     // Probe on every (re)open; the probe is single-flighted, so the startup
     // pair (loadInitial + onopen) still costs one request.
-    probeMpd();
+    //
+    // When the probe succeeds, also re-sync the mounted list views: notices
+    // missed while the link was dead are lost — `database-changed` included,
+    // which is what normally refreshes them — so after an outage the queue
+    // could otherwise show its pre-outage state indefinitely. On the first
+    // open this is a no-op: the views fetch themselves as they mount.
+    probeMpd().then((up) => {
+      if (up && generation === wsGeneration) {
+        mountedViews.forEach((view) => view.refresh?.());
+      }
+    });
   };
   socket.onmessage = (event) => {
     if (generation !== wsGeneration) return; // Abandoned
@@ -420,7 +495,7 @@ function connect() {
 setInterval(() => {
   if (document.hidden || !ws) return; // Hidden pages get frozen anyway
   if (ws.readyState === WebSocket.OPEN) {
-    if (connectionStale()) reconnectNow();
+    if (connectionStale(HEARTBEAT_TIMEOUT_MS)) reconnectNow();
   } else if (
     ws.readyState === WebSocket.CONNECTING &&
     performance.now() - wsOpenedAt > CONNECT_TIMEOUT_MS
@@ -433,10 +508,27 @@ setInterval(() => {
 
 // Back to the foreground (phone unlocked, tab refocused): the link may have
 // died while the page was frozen, so check now instead of waiting out the
-// next watchdog tick.
+// next watchdog tick. Three cases:
+//
+// - Mid-backoff when the page froze: dial now; the delay only ever spaced out
+//   retries against a server we could not reach, and something just proved we
+//   can.
+// - OPEN with a stale beat (see RESUME_STALE_MS): replace the socket. The
+//   watchdog's 120s threshold would leave a socket that died during a short
+//   lock looking alive for up to two minutes.
+// - OPEN with a recent beat: the link probably survived, but it may have died
+//   moments before the freeze — fire the probe as a canary. Its failure path
+//   is two-pronged: a network-level error reclaims the socket through the
+//   hook below, and any other failure raises the banner (which retries).
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden || !ws || ws.readyState !== WebSocket.OPEN) return;
-  if (connectionStale()) reconnectNow();
+  if (document.hidden) return;
+  if (!ws) {
+    retryNow();
+    return;
+  }
+  if (ws.readyState !== WebSocket.OPEN) return; // CONNECTING: the watchdog's handshake cap owns it
+  if (connectionStale(RESUME_STALE_MS)) reconnectNow();
+  else probeMpd();
 });
 
 // Connectivity just came back. A socket that stayed "open" across an outage
@@ -445,11 +537,21 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("online", () => {
   if (ws?.readyState === WebSocket.OPEN) {
     reconnectNow();
-  } else if (!ws && reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-    connect();
+  } else if (!ws) {
+    retryNow();
   }
+});
+
+// The API layer reports network-level failures (fetch rejected before any
+// HTTP response): the path to the server is broken, and the WebSocket rides
+// the same path — a socket still reporting OPEN is almost certainly a zombie.
+// Reclaim it immediately instead of waiting for its heartbeats to age out;
+// this turns "tap a control after unlock, get an error toast, UI stays dead"
+// into an instant reconnect. HTTP error statuses and timeouts deliberately do
+// not fire this (a wedged MPD must not churn a healthy WebSocket), and when
+// the socket is already down the backoff loop owns recovery.
+setNetworkErrorHook(() => {
+  if (ws?.readyState === WebSocket.OPEN) reconnectNow();
 });
 
 function loadInitial() {
