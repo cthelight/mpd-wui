@@ -20,6 +20,10 @@ nucleo-matcher = { workspace = true }
 mpd-mock = { path = "../mpd-mock" }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = { workspace = true }
+# Real-socket WebSocket client for the /ws tests; already in the tree via
+# axum's ws feature, so this adds no new compilation.
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
 
 [lints]
 workspace = true

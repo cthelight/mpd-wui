@@ -1,15 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use mpd_api::{AppState, router, spawn_cache_invalidation};
 use mpd_client::{MpdClient, MpdConfig, MpdEvent};
 use mpd_mock::{MockMpd, MockState};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 
 type FieldList = Vec<(String, String)>;
@@ -1481,4 +1484,154 @@ async fn set_partition_empty_name_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket liveness (real socket; the in-process router cannot carry one)
+// ---------------------------------------------------------------------------
+
+/// Serve the router on an ephemeral port and return its `/ws` URL, the
+/// listen address (for raw-socket clients) and a handle to shut the server
+/// down.
+async fn serve_ws(
+    state: AppState,
+) -> (String, std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    (format!("ws://{addr}/ws"), addr, handle)
+}
+
+/// Connect a client whose MPD is healthy, with the liveness tick shortened
+/// so the tests observe several beats in milliseconds.
+async fn ws_state_with_short_tick(mock: &MockMpd) -> AppState {
+    let (host, port) = mock.host_port();
+    let client = MpdClient::connect(MpdConfig::new(host, port, None)).await;
+    let mut state = AppState::new(client, Duration::from_secs(60));
+    state.ws_ping_interval = Duration::from_millis(200);
+    state
+}
+
+/// The frontend watchdog keys its liveness check off the app-level heartbeat
+/// frame — a regression in the handler's tick branch would silently strand
+/// clients on "stale" links. Assert the frames actually reach the wire, in
+/// order behind the initial snapshot, and that a peer which answers pongs
+/// (like a browser, below JS) is never reclaimed.
+#[tokio::test]
+async fn websocket_emits_heartbeats_on_the_wire() {
+    let mock = MockMpd::start(MockState {
+        status: fields(&[("state", "play"), ("volume", "42")]),
+        ..Default::default()
+    })
+    .await;
+    let state = ws_state_with_short_tick(&mock).await;
+    let (url, _addr, server) = serve_ws(state).await;
+
+    let (mut socket, _upgrade) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    let mut hearts = 0;
+    let mut saw_fresh_status = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (hearts < 3 || !saw_fresh_status) && Instant::now() < deadline {
+        let msg = tokio::time::timeout(deadline - Instant::now(), socket.next())
+            .await
+            .expect("a frame within the deadline")
+            .expect("the stream stays open while the peer pongs")
+            .expect("no protocol error");
+        match msg {
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                match value["type"].as_str() {
+                    Some("heartbeat") => hearts += 1,
+                    Some("status") if value["snapshot"]["status"]["volume"] == 42 => {
+                        saw_fresh_status = true;
+                    }
+                    _ => {}
+                }
+            }
+            // Answer the protocol ping like a browser does (below JS) so the
+            // reclamation budget never runs out during this test.
+            Message::Ping(payload) => {
+                socket.send(Message::Pong(payload)).await.unwrap();
+            }
+            _ => {}
+        }
+    }
+    server.abort();
+
+    assert!(saw_fresh_status, "the first frame must carry a fresh snapshot");
+    assert!(
+        hearts >= 3,
+        "the handler must emit the app-level heartbeat every tick, saw {hearts}"
+    );
+}
+
+/// A peer whose link died silently (the scenario the heartbeat exists for)
+/// sends nothing — not even the pongs browsers generate below JS. The
+/// handler must reclaim itself after the missed-pong budget instead of
+/// lingering until the kernel's ~15-minute retransmit timeout.
+///
+/// The silent peer is a raw socket, not a tungstenite client: tungstenite
+/// queues a Pong as soon as it *reads* a Ping, so it cannot emulate a peer
+/// that never answers — the handshake here is done by hand and the socket
+/// then goes fully silent.
+#[tokio::test]
+async fn websocket_reclaims_a_silent_peer() {
+    let mock = MockMpd::start(MockState::default()).await;
+    let state = ws_state_with_short_tick(&mock).await;
+    let (_url, addr, server) = serve_ws(state).await;
+
+    // Complete the WebSocket handshake over a raw socket…
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"GET /ws HTTP/1.1\r\n\
+              Host: 127.0.0.1\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    // …read the 101 response, then say nothing, ever.
+    let mut buf = [0u8; 4096];
+    let mut head = Vec::new();
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "server must complete the upgrade");
+        head.extend_from_slice(&buf[..n]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "upgrade must succeed: {}",
+        String::from_utf8_lossy(&head)
+    );
+
+    // With a 200ms tick and a budget of three, the server must close within
+    // ~1s; the deadline only guards against a hang. Frames read here (the
+    // heartbeats, then the closing handshake) are counted but never answered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut closed = false;
+    let mut frames = 0usize;
+    while Instant::now() < deadline && !closed {
+        match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await {
+            Ok(Ok(0)) => closed = true, // FIN: the server closed the connection
+            Ok(Ok(n)) => frames += n,
+            Ok(Err(_)) => closed = true, // a reset also proves the server hung up
+            Err(_) => {} // tick expired; keep waiting for the close
+        }
+    }
+    server.abort();
+
+    assert!(
+        frames > 0,
+        "the handler must have been serving heartbeats before reclaiming"
+    );
+    assert!(
+        closed,
+        "a peer that never pongs must be reclaimed by the server"
+    );
 }
