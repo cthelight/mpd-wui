@@ -519,6 +519,49 @@ async fn wedged_server_is_retried_and_recovers() {
 }
 
 #[tokio::test]
+async fn non_mpd_greeting_is_rejected() {
+    // A peer whose first line is not an `OK MPD ...` greeting is not an MPD
+    // server (a proxy, a wrong port, ...). Before the greeting was validated,
+    // the command session accepted anything non-empty — and since this mock
+    // still answers commands, it would have established, primed "successfully"
+    // and served from a non-MPD endpoint while the idle session backed off.
+    let server = MockMpd::start(MockState {
+        bad_greeting: true,
+        status: fields(&[("state", "play"), ("volume", "42")]),
+        ..Default::default()
+    })
+    .await;
+
+    let mut config = config_for(server.port());
+    config.establish_timeout = Duration::from_millis(150);
+    config.command_timeout = Duration::from_millis(250);
+    let client = MpdClient::connect(config).await;
+    let mut rx = client.events();
+
+    // A rejected session never completes the handshake: no `Reconnected` may
+    // arrive within a window that spans several backoff attempts.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut reconnected = false;
+    while Instant::now() < deadline {
+        if let Ok(Ok(MpdEvent::Reconnected)) = timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            reconnected = true;
+            break;
+        }
+    }
+    assert!(
+        !reconnected,
+        "a non-MPD greeting must not establish the command session"
+    );
+
+    // And commands must fail rather than be served.
+    assert!(
+        client.status().await.is_err(),
+        "a non-MPD endpoint must not serve commands"
+    );
+}
+
+#[tokio::test]
 async fn queue_commands_succeed() {
     let server = MockMpd::start(MockState {
         search: vec![

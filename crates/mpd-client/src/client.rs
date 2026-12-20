@@ -755,10 +755,20 @@ async fn run_command_session(
     let mut writer = w;
 
     // `Ok(0)` is EOF, not a greeting: an empty one must fail the session
-    // rather than continue with a version-less "OK MPD".
+    // rather than continue with a version-less "OK MPD". The line must also
+    // start with `OK`, as the idle session requires: any other first line
+    // means the peer is not speaking MPD, and treating it as a server would
+    // mark the session established, swallow the priming failures below, and
+    // retry in a tight loop against an endpoint that will never serve.
     let mut greeting = String::new();
     match tokio::time::timeout(config.establish_timeout, reader.read_line(&mut greeting)).await {
-        Ok(Ok(n)) if n > 0 => {}
+        Ok(Ok(n)) if n > 0 && greeting.trim().starts_with("OK") => {}
+        Ok(Ok(_)) => {
+            return SessionOutcome::Lost {
+                error: format!("greeting is not an MPD greeting: {:?}", greeting.trim()),
+                established,
+            };
+        }
         _ => {
             return SessionOutcome::Lost {
                 error: "no greeting".into(),

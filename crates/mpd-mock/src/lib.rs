@@ -54,6 +54,12 @@ pub struct MockState {
     /// kernel complete TCP handshakes. Exercises the client's establishment
     /// deadlines and its retry-until-recovery behavior.
     pub silent_accept: bool,
+    /// Send a greeting that does not start with `OK`, emulating a non-MPD
+    /// endpoint (a proxy, a wrong port, ...). The client must reject it as
+    /// "not an MPD server" instead of establishing against it. Commands are
+    /// still answered, so a client that wrongly accepts the greeting would
+    /// serve normally — making the rejection observable.
+    pub bad_greeting: bool,
     /// Next song `Id` to assign to items added to the playlist.
     pub next_id: u32,
     /// Commands to answer with an `ACK` failure, to exercise error paths.
@@ -99,6 +105,7 @@ impl Default for MockState {
             password: None,
             connection_timeout: None,
             silent_accept: false,
+            bad_greeting: false,
             next_id: 0,
             fail_commands: Vec::new(),
             stall_commands: Vec::new(),
@@ -315,13 +322,21 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>) {
     let idle_timeout = st.connection_timeout;
     let chunk = st.write_chunk_size;
     let silent = st.silent_accept;
+    let bad_greeting = st.bad_greeting;
     drop(st);
 
     // A wedged server: the kernel completed the handshake (the client's
     // `connect` succeeded) but no greeting ever arrives. The read loop below
     // still runs, so the connection ends cleanly when the client's
     // establishment deadline expires and it hangs up.
-    if !silent {
+    if silent {
+        // No greeting at all.
+    } else if bad_greeting {
+        // A non-MPD endpoint: the first line is not an `OK MPD ...` greeting,
+        // but every command after it is still answered.
+        let _ = write_all_chunked(&mut w, b"HELLO\n", chunk).await;
+        let _ = w.flush().await;
+    } else {
         let _ = write_all_chunked(&mut w, b"OK MPD 0.23.0\n", chunk).await;
         let _ = w.flush().await;
     }
