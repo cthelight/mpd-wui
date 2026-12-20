@@ -29,12 +29,10 @@ const bannerEl = document.getElementById("conn-banner");
 const bannerMsg = document.querySelector("[data-banner-msg]");
 
 // MPD reachability is distinct from the WebSocket link being open: the server
-// can push a stale snapshot while MPD is down. Track the two separately and
-// surface the MPD state in the dot + banner.
-let mpdUp = false;
+// can push a stale snapshot while MPD is down. The dot + banner surface the
+// MPD state; nothing caches it across a reconnect (see the onopen probe).
 
 function setMpd(up, message) {
-  mpdUp = up;
   // The dot is color-only, so carry the state in an accessible label (and a
   // tooltip) as well; the banner below announces the outage as a live region.
   const label = up ? "MPD connected" : `MPD unreachable${message ? `: ${message}` : ""}`;
@@ -293,6 +291,10 @@ function navigate(route, replace = false) {
 let wsAttempts = 0;
 let ws = null; // Current socket; null while disconnected and awaiting retry
 let wsGeneration = 0; // Bumped whenever a socket is abandoned; guards its handlers
+// Liveness timestamps use the monotonic performance.now() clock, never the
+// wall clock: NTP re-syncs (common right after a phone unlocks and the
+// network re-establishes) can jump it backwards, which would freeze the
+// staleness checks on a link that is in fact dead.
 let lastBeat = 0; // When the server last sent anything (heartbeat or status)
 let wsOpenedAt = 0; // When the current socket was created (handshake timeout)
 let reconnectTimer = null;
@@ -354,7 +356,7 @@ function reconnectNow() {
 }
 
 function connectionStale() {
-  return Date.now() - lastBeat > HEARTBEAT_TIMEOUT_MS;
+  return performance.now() - lastBeat > HEARTBEAT_TIMEOUT_MS;
 }
 
 function connect() {
@@ -362,25 +364,25 @@ function connect() {
   const url = config.wsUrl(location.protocol, location.host);
   const socket = new WebSocket(url);
   ws = socket;
-  lastBeat = Date.now();
-  wsOpenedAt = Date.now();
+  lastBeat = performance.now();
+  wsOpenedAt = performance.now();
 
   socket.onopen = () => {
     if (generation !== wsGeneration) return; // Abandoned; a newer socket owns state
     wsAttempts = 0;
-    lastBeat = Date.now();
-    // The link is up, but the server may be pushing a stale snapshot while
-    // MPD is down; probe to learn the real state. Skip the probe when we
-    // already know MPD is reachable: the server's first message is a fresh
-    // snapshot, and the disconnected/reconnected events keep `mpdUp` honest
-    // from then on.
-    if (!mpdUp) probeMpd();
+    lastBeat = performance.now();
+    // The link is up, but MPD's state is unknown: `disconnected`/
+    // `reconnected` notices travel over this very link, so the ones delivered
+    // while it was dead are lost and no cached value survives a reconnect.
+    // Probe on every (re)open; the probe is single-flighted, so the startup
+    // pair (loadInitial + onopen) still costs one request.
+    probeMpd();
   };
   socket.onmessage = (event) => {
     if (generation !== wsGeneration) return; // Abandoned
     // Any message proves the link is alive; `heartbeat` frames exist purely
     // for this and carry no UI payload.
-    lastBeat = Date.now();
+    lastBeat = performance.now();
     let message;
     try {
       message = JSON.parse(event.data);
@@ -421,7 +423,7 @@ setInterval(() => {
     if (connectionStale()) reconnectNow();
   } else if (
     ws.readyState === WebSocket.CONNECTING &&
-    Date.now() - wsOpenedAt > CONNECT_TIMEOUT_MS
+    performance.now() - wsOpenedAt > CONNECT_TIMEOUT_MS
   ) {
     abandon(ws);
     ws = null;
