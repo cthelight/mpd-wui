@@ -19,6 +19,20 @@ function noteNetworkError(err) {
   if (err instanceof TypeError) networkErrorHook?.(err);
 }
 
+// Hook for the app layer: fired when a command POST fails before any HTTP
+// response came back — the request timed out (the path is half-open: common
+// right after a phone wakes, and the kept-alive views mean the UI can look
+// fully functional while it is) or the network rejected it outright. Such a
+// failure is exactly what the app's reachability probe measures, so the hook
+// lets a timed-out tap trigger the re-verification that raises or clears the
+// outage banner instead of ending with a toast and a possibly stale UI. HTTP
+// error statuses deliberately do not fire this: a 502 proves the server
+// answered, and its message already reached the user.
+let stallHook = null;
+export function setStallHook(fn) {
+  stallHook = fn;
+}
+
 // One wording for transport failures, shared by the outage banner, command
 // toasts and view error panes: the same network condition should read the
 // same everywhere. HTTP errors keep their status-prefixed message.
@@ -84,9 +98,12 @@ export async function post(path, body) {
     return res.json().catch(() => ({}));
   } catch (err) {
     noteNetworkError(err);
+    // Path-level failure (timeout or network rejection): hand it to the
+    // app's probe. Keyed off the raw error, so HTTP errors from
+    // `errorFromResponse` (plain Errors) do not fire the hook.
+    if (err?.name === "AbortError" || err instanceof TypeError) stallHook?.(err);
     // Uniform wording for every failure mode (timeout, network, HTTP error);
-    // noteNetworkError saw the raw error above, so the hook still keys off
-    // its real type.
+    // the hooks above saw the raw error, so they still key off its real type.
     throw new Error(describeError(err));
   } finally {
     clearTimeout(timer);

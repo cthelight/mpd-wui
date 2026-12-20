@@ -149,9 +149,13 @@ fn asset_bytes(file: &rust_embed::EmbeddedFile, path: &str) -> Bytes {
     }
 }
 
-/// The shell and the manifest are revalidated on every load; assets are cached briefly.
+/// The shell and the manifest are revalidated on every load; assets are cached
+/// briefly — except in debug builds, which read `web/` from disk on every
+/// request. There, a cached asset would silently serve pre-edit JS and make a
+/// "fixed but still broken" report indistinguishable from a real regression,
+/// so debug serves everything no-cache.
 fn cache_for(path: &str) -> &'static str {
-    if path == "index.html" || path == MANIFEST_PATH {
+    if path == "index.html" || path == MANIFEST_PATH || cfg!(debug_assertions) {
         "no-cache"
     } else {
         "public, max-age=600"
@@ -219,7 +223,15 @@ mod tests {
     fn cache_for_is_stricter_for_shell() {
         assert_eq!(cache_for("index.html"), "no-cache");
         assert_eq!(cache_for("manifest.webmanifest"), "no-cache");
-        assert_eq!(cache_for("css/styles.css"), "public, max-age=600");
+        // Tests run in debug, where assets are no-cache too; release keeps a
+        // brief asset cache.
+        let assets = if cfg!(debug_assertions) {
+            "no-cache"
+        } else {
+            "public, max-age=600"
+        };
+        assert_eq!(cache_for("css/styles.css"), assets);
+        assert_eq!(cache_for("js/app.js"), assets);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // mpd-wui app entry: mounts views, wires the WebSocket status stream.
-import { get, post, setNetworkErrorHook, describeError } from "./api.js";
+import { get, post, setNetworkErrorHook, setStallHook, describeError } from "./api.js";
 import { config } from "./config.js";
 import { mountNowPlaying, renderMiniPlayer } from "./nowplaying.js";
 import { mountQueue } from "./queue.js";
@@ -608,6 +608,16 @@ window.addEventListener("online", () => {
 setNetworkErrorHook(() => {
   if (ws?.readyState === WebSocket.OPEN) reconnectNow();
 });
+
+// A command POST that timed out or never got a response says the path to the
+// server is suspect — exactly what the reachability probe measures, and what
+// the outage banner and its retry ladder exist for. Without this, a tap in
+// the half-open window right after a wake ends with a toast and a UI that may
+// be stale (the views are kept alive, so they can look fully functional);
+// with it, the tap itself triggers the re-verification that raises or clears
+// the banner. Single-flighted: a probe already in flight from the resume path
+// is reused rather than duplicated.
+setStallHook(() => probeMpd());
 
 function loadInitial() {
   probeMpd();
