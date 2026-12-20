@@ -828,6 +828,15 @@ async fn run_command_session(
     }
     established = true;
 
+    // The post-greeting priming below is deliberately unbounded. A peer that
+    // is *alive but silent* — the kernel keeps ACKing TCP keepalive probes
+    // while a single-threaded MPD wedged mid-rescan answers nothing — parks
+    // the session here with no `Disconnected` event. That is the lesser evil:
+    // tearing down and reconnecting cannot help (the next connection hits the
+    // same wedged event loop, greeting included), the UI's outage signal is
+    // the client-side probe rather than this session, and TCP keepalive still
+    // errors a genuinely dead peer in ~25s. When the server unsticks, the
+    // priming replies flush and the session serves — no reconnect churn.
     {
         caps.write().await.version = version;
         if let Ok(raw) = send_one(&mut reader, &mut writer, "commands").await {
