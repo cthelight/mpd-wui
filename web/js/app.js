@@ -37,18 +37,28 @@ const bannerMsg = document.querySelector("[data-banner-msg]");
 // produces no new onopen, and Android frequently fires no `online` event when
 // Wi-Fi returns. Without a retry the banner would stick on a healthy server
 // until manual reload, reading as "reconnect failed" when it did not. While
-// the banner is up, re-probe on this cadence; a successful probe clears it,
-// and authoritative `disconnected`/`reconnected` notices still override in
-// between. Single-flighted, so a slow probe cannot stack up.
+// the banner is up, re-probe; a successful probe clears it, and authoritative
+// `disconnected`/`reconnected` notices still override in between.
+// Single-flighted, so a slow probe cannot stack up.
+//
+// The first re-probe after the banner *enters* comes quickly: the dominant
+// trigger is a probe that failed while the network was still re-associating
+// after a wake, and that window closes in seconds — waiting a full interval
+// to re-check would leave the banner up long after the server answered again.
+// Later retries settle to the calm cadence, matching the server's heartbeat:
+// an MPD that is genuinely down self-heals via the `reconnected` notice, and
+// a dead server is owned by the WebSocket backoff loop, so neither needs a
+// hot probe rate.
+const REPROBE_FIRST_MS = 5_000;
 const REPROBE_INTERVAL_MS = 30_000;
 let reprobeTimer = null;
 
-function scheduleReprobe() {
+function scheduleReprobe(delayMs) {
   if (reprobeTimer) return;
   reprobeTimer = setTimeout(() => {
     reprobeTimer = null;
     probeMpd();
-  }, REPROBE_INTERVAL_MS);
+  }, delayMs);
 }
 
 function setMpd(up, message) {
@@ -68,9 +78,12 @@ function setMpd(up, message) {
       reprobeTimer = null;
     }
   } else {
+    // Entering the outage (banner was hidden) gets the quick first retry; an
+    // already-showing banner just keeps the calm cadence.
+    const entering = bannerEl.hidden;
     bannerMsg.textContent = message || "MPD is unreachable";
     bannerEl.hidden = false;
-    scheduleReprobe();
+    scheduleReprobe(entering ? REPROBE_FIRST_MS : REPROBE_INTERVAL_MS);
   }
 }
 
