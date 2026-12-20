@@ -36,35 +36,39 @@ const bannerMsg = document.querySelector("[data-banner-msg]");
 // still re-associating — and nothing else would retry it: a connected socket
 // produces no new onopen, and Android frequently fires no `online` event when
 // Wi-Fi returns. Without a retry the banner would stick on a healthy server
-// until manual reload, reading as "reconnect failed" when it did not. While
-// the banner is up, re-probe; a successful probe clears it, and authoritative
-// `disconnected`/`reconnected` notices still override in between.
-// Single-flighted, so a slow probe cannot stack up.
+// until manual reload, reading as "reconnect failed" when it did not.
 //
-// The first re-probe after the banner *enters* comes quickly: the dominant
-// trigger is a probe that failed while the network was still re-associating
-// after a wake, and that window closes in seconds — waiting a full interval
-// to re-check would leave the banner up long after the server answered again.
-// Later retries settle to the calm cadence, matching the server's heartbeat:
-// an MPD that is genuinely down self-heals via the `reconnected` notice, and
-// a dead server is owned by the WebSocket backoff loop, so neither needs a
-// hot probe rate.
-const REPROBE_FIRST_MS = 5_000;
-const REPROBE_INTERVAL_MS = 30_000;
+// While the banner is up, re-probes escalate: 2s after the previous failure,
+// doubling up to a 30s cap. The tight early rungs catch the re-association
+// window (seconds wide) as soon as it closes; the cap keeps a genuinely dead
+// server or MPD calm — those self-heal via the authoritative
+// `disconnected`/`reconnected` notices and the WebSocket backoff loop anyway.
+// A success resets the ladder. Single-flighted, so a slow probe cannot stack
+// up; and every server message that arrives while the banner is up triggers
+// an immediate re-check — positive evidence the server is alive makes the
+// last probe result stale, whatever rung the ladder is on.
+const REPROBE_START_MS = 2_000;
+const REPROBE_MAX_MS = 30_000;
 let reprobeTimer = null;
+let reprobeDelayMs = REPROBE_START_MS;
+// Whether MPD is currently believed unreachable (banner showing). Drives only
+// *when* to re-check — never skips a probe or substitutes for one; the probe
+// itself stays the single source of truth.
+let bannerUp = false;
 
-function scheduleReprobe(delayMs) {
+function scheduleReprobe() {
   if (reprobeTimer) return;
   reprobeTimer = setTimeout(() => {
     reprobeTimer = null;
     probeMpd();
-  }, delayMs);
+  }, reprobeDelayMs);
 }
 
 function setMpd(up, message) {
   // The dot is color-only, so carry the state in an accessible label (and a
   // tooltip) as well; the banner below announces the outage as a live region.
   const label = up ? "MPD connected" : `MPD unreachable${message ? `: ${message}` : ""}`;
+  bannerUp = up;
   if (connEl) {
     connEl.classList.toggle("up", up);
     connEl.setAttribute("aria-label", label);
@@ -77,13 +81,11 @@ function setMpd(up, message) {
       clearTimeout(reprobeTimer);
       reprobeTimer = null;
     }
+    reprobeDelayMs = REPROBE_START_MS;
   } else {
-    // Entering the outage (banner was hidden) gets the quick first retry; an
-    // already-showing banner just keeps the calm cadence.
-    const entering = bannerEl.hidden;
     bannerMsg.textContent = message || "MPD is unreachable";
     bannerEl.hidden = false;
-    scheduleReprobe(entering ? REPROBE_FIRST_MS : REPROBE_INTERVAL_MS);
+    scheduleReprobe();
   }
 }
 
@@ -114,7 +116,14 @@ async function doProbeMpd() {
     return true;
   } catch (err) {
     const message =
-      err?.name === "AbortError" ? "MPD may be unreachable (timed out)" : err?.message || String(err);
+      err?.name === "AbortError"
+        ? "MPD may be unreachable (timed out)"
+        : err instanceof TypeError
+          ? "Can't reach the server"
+          : err?.message || String(err);
+    // Push the next re-probe one rung out *before* setMpd, so the schedule it
+    // creates uses the doubled delay: 2s, 4s, 8s, … up to the cap.
+    reprobeDelayMs = Math.min(reprobeDelayMs * 2, REPROBE_MAX_MS);
     setMpd(false, message);
     return false;
   } finally {
@@ -335,9 +344,10 @@ function navigate(route, replace = false) {
 //    `setNetworkErrorHook` registration below): the HTTP path and the
 //    WebSocket ride the same origin and path, so a failed fetch while the
 //    socket reports OPEN is proof the socket is a zombie.
-// 5. While the MPD banner is up, probes retry on a cadence, so a probe that
+// 5. While the MPD banner is up, probes retry on an escalating ladder and
+//    every server message triggers an immediate re-check, so a probe that
 //    failed during the network's re-association window cannot stick the
-//    banner on a healthy server (see `scheduleReprobe`).
+//    banner on a healthy server (see the re-probe block above).
 
 let wsAttempts = 0;
 let ws = null; // Current socket; null while disconnected and awaiting retry
@@ -449,6 +459,12 @@ function connect() {
     if (generation !== wsGeneration) return; // Abandoned; a newer socket owns state
     wsAttempts = 0;
     lastBeat = performance.now();
+    // A successful handshake is direct evidence the network just came up —
+    // TCP connected and the HTTP upgrade completed. Reset the re-probe ladder
+    // so failures right after the wake retry tight (2s) instead of inheriting
+    // a rung escalated by fast failures during the down window; a probe that
+    // fails from here escalates again from the fresh rung.
+    reprobeDelayMs = REPROBE_START_MS;
     // The link is up, but MPD's state is unknown: `disconnected`/
     // `reconnected` notices travel over this very link, so the ones delivered
     // while it was dead are lost and no cached value survives a reconnect.
@@ -477,6 +493,12 @@ function connect() {
     } catch {
       return;
     }
+    // Positive evidence the server is reachable: if the outage banner is
+    // still up, the last probe result is stale — re-check now instead of
+    // waiting for the next ladder rung. Runs before the dispatch below, so a
+    // `disconnected` notice (which raises the banner in the same dispatch)
+    // does not immediately trigger a probe; single-flight dedupes the rest.
+    if (bannerUp) probeMpd();
     if (message.type === "status" && message.snapshot) {
       setSnapshot(message.snapshot);
     } else if (message.type === "disconnected") {
