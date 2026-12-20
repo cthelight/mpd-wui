@@ -1,6 +1,7 @@
 // Settings view: server info, database maintenance, local cache, audio outputs
 // and partitions.
 import { get, post } from "./api.js";
+import { UI_BUILD } from "./config.js";
 import { icon } from "./icons.js";
 import { escapeHtml, toast } from "./util.js";
 
@@ -52,6 +53,9 @@ export function mountSettings(container) {
         <section class="settings-card" aria-labelledby="settings-server">
           <h2 id="settings-server">Server</h2>
           <div class="server-status" data-server-status>Loading…</div>
+          <!-- Rendered unconditionally, including while MPD is unreachable:
+               this is the line to check when a device report is ambiguous. -->
+          <p class="server-build">UI ${escapeHtml(UI_BUILD)}</p>
         </section>
         <section class="settings-card" aria-labelledby="settings-database">
           <div class="settings-card-header">

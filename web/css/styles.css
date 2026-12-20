@@ -630,6 +630,8 @@ button.crumb:hover { color: var(--fg); background: var(--bg-elev); }
 }
 .server-status { display: grid; gap: 6px; color: var(--fg-dim); }
 .server-status strong { color: var(--fg); font-weight: 600; }
+/* Frontend build stamp (Settings → Server): dim, like the status lines. */
+.server-build { margin: 8px 0 0; color: var(--fg-dim); }
 .db-status { color: var(--fg-dim); font-size: 0.9em; }
 .db-status.active { color: var(--accent); }
 .stats-grid {
