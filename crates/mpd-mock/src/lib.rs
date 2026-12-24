@@ -132,10 +132,10 @@ impl MockMpd {
     pub async fn start(state: MockState) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind mock mpd");
+            .unwrap_or_else(|e| panic!("bind mock mpd: {e}"));
         let addr = listener
             .local_addr()
-            .expect("bound listener has an address");
+            .unwrap_or_else(|e| panic!("bound listener has an address: {e}"));
         let state = Arc::new(Mutex::new(state));
         let accept_state = state.clone();
         let handle = tokio::spawn(async move {
@@ -399,198 +399,254 @@ async fn handle_cmd(
         None => (cmd, ""),
     };
 
-    let delay = {
+    // Bookkeeping and the simulated-failure short-circuit run under the lock;
+    // the failure *write* happens after the guard is dropped.
+    let fail_ack = {
         let mut st = state.lock().await;
         *st.command_counts.entry(name.to_string()).or_insert(0) += 1;
         if st.fail_commands.iter().any(|c| c == name) {
-            write_all_chunked(w, b"ACK [5@1] simulated failure\n", chunk).await?;
-            let _ = w.flush().await;
-            return Ok(());
+            Some("ACK [5@1] simulated failure\n".to_string())
+        } else if st.stall_commands.iter().any(|c| c == name) {
+            return Ok(()); // stalled: never answer
+        } else {
+            None
         }
-        if st.stall_commands.iter().any(|c| c == name) {
-            return Ok(());
-        }
+    };
+    if let Some(ack) = fail_ack {
+        write_all_chunked(w, ack.as_bytes(), chunk).await?;
+        let _ = w.flush().await;
+        return Ok(());
+    }
+
+    // The artificial delay is applied *outside* the state lock so other
+    // connections stay responsive.
+    let delay = {
+        let st = state.lock().await;
         st.command_delays.get(name).copied()
     };
-    // Sleep outside the state lock so other connections stay responsive.
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
 
-    match name {
+    // Each arm computes its response (and mutates state) under a short-lived
+    // guard, then the response is written with no lock held. The state machine
+    // is never observed mid-write by another connection.
+    let response = match name {
         "password" => {
-            let st = state.lock().await;
-            if st.password.as_deref() == Some(unquote(rest)) {
-                write_all_chunked(w, b"OK\n", chunk).await?;
+            let accept = {
+                let st = state.lock().await;
+                st.password.as_deref() == Some(unquote(rest))
+            };
+            if accept {
+                b"OK\n".to_vec()
             } else {
-                write_all_chunked(w, b"ACK [50@1] password not set\n", chunk).await?;
+                b"ACK [50@1] password not set\n".to_vec()
             }
         }
         "status" => {
-            let st = state.lock().await;
-            write_fields(w, &st.status, chunk).await?;
-            // Real MPD always reports `playlistlength`; mirror it so callers that
-            // read it (e.g. `playlist_count`) observe the live playlist size when
-            // a test has not pinned an explicit value.
-            if !st.status.iter().any(|(k, _)| k == "playlistlength") {
-                let n = st.playlist.len();
-                write_all_chunked(w, format!("playlistlength: {n}\n").as_bytes(), chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = fields_bytes(&st.status);
+                // Real MPD always reports `playlistlength`; mirror it so callers
+                // that read it (e.g. `playlist_count`) observe the live playlist
+                // size when a test has not pinned an explicit value.
+                if !st.status.iter().any(|(k, _)| k == "playlistlength") {
+                    buf.extend_from_slice(format!("playlistlength: {}\n", st.playlist.len()).as_bytes());
+                }
+                // Real MPD (>= 0.21) always reports the client's current partition.
+                if !st.status.iter().any(|(k, _)| k == "partition") {
+                    buf.extend_from_slice(format!("partition: {}\n", st.current_partition).as_bytes());
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            // Real MPD (≥ 0.21) always reports the client's current partition.
-            if !st.status.iter().any(|(k, _)| k == "partition") {
-                let p = st.current_partition.clone();
-                write_all_chunked(w, format!("partition: {p}\n").as_bytes(), chunk).await?;
-            }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "currentsong" => {
-            let st = state.lock().await;
-            if let Some(song) = &st.currentsong {
-                write_fields(w, song, chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                if let Some(song) = &st.currentsong {
+                    buf.extend_from_slice(&fields_bytes(song));
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "stats" => {
-            let st = state.lock().await;
-            write_fields(w, &st.stats, chunk).await?;
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = fields_bytes(&st.stats);
+                buf.extend_from_slice(b"OK\n");
+                buf
+            }
         }
         "outputs" => {
-            let st = state.lock().await;
-            for item in &st.outputs {
-                write_fields(w, item, chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                for item in &st.outputs {
+                    buf.extend_from_slice(&fields_bytes(item));
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         // Mirrors MPD's `handle_enableoutput`/`handle_disableoutput`/
         // `handle_toggleoutput`: the id must name an existing output, else
         // `ACK [2@..] No such audio output`.
         "enableoutput" | "disableoutput" | "toggleoutput" => {
-            let mut st = state.lock().await;
-            let id = rest.trim().parse::<u32>().ok();
-            let group = id.and_then(|id| {
-                st.outputs.iter_mut().find(|g| {
-                    g.iter()
-                        .any(|(k, v)| k == "outputid" && v == &id.to_string())
-                })
-            });
-            match group {
-                None => {
+            {
+                let mut st = state.lock().await;
+                let id = rest.trim().parse::<u32>().ok();
+                let mut buf = Vec::new();
+                if let Some(id) = id {
+                    if let Some(group) = st.outputs.iter_mut().find(|g| {
+                        g.iter().any(|(k, v)| k == "outputid" && v == &id.to_string())
+                    }) {
+                        let next = match name {
+                            "enableoutput" => "1",
+                            "disableoutput" => "0",
+                            _ => {
+                                let cur = group
+                                    .iter()
+                                    .find(|(k, _)| k == "outputenabled")
+                                    .map(|(_, v)| v.as_str())
+                                    .unwrap_or("1");
+                                if cur == "1" { "0" } else { "1" }
+                            }
+                        };
+                        set_field(group, "outputenabled", next);
+                        buf.extend_from_slice(b"OK\n");
+                    } else {
+                        let ack = format!("ACK [2@0] {{{name}}} No such audio output\n");
+                        buf.extend_from_slice(ack.as_bytes());
+                    }
+                } else {
                     let ack = format!("ACK [2@0] {{{name}}} No such audio output\n");
-                    write_all_chunked(w, ack.as_bytes(), chunk).await?;
+                    buf.extend_from_slice(ack.as_bytes());
                 }
-                Some(group) => {
-                    let next = match name {
-                        "enableoutput" => "1",
-                        "disableoutput" => "0",
-                        _ => {
-                            let cur = group
-                                .iter()
-                                .find(|(k, _)| k == "outputenabled")
-                                .map(|(_, v)| v.as_str())
-                                .unwrap_or("1");
-                            if cur == "1" { "0" } else { "1" }
-                        }
-                    };
-                    set_field(group, "outputenabled", next);
-                    write_all_chunked(w, b"OK\n", chunk).await?;
-                }
+                buf
             }
         }
         "listpartitions" => {
-            let st = state.lock().await;
-            for p in &st.partitions {
-                write_all_chunked(w, format!("partition: {p}\n").as_bytes(), chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                for p in &st.partitions {
+                    buf.extend_from_slice(format!("partition: {p}\n").as_bytes());
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         // Mirrors MPD's `handle_partition`: an unknown name is an error.
         "partition" => {
-            let mut st = state.lock().await;
-            let target = unquote(rest);
-            if st.partitions.iter().any(|p| p == target) {
-                st.current_partition = target.to_string();
-                write_all_chunked(w, b"OK\n", chunk).await?;
-            } else {
-                let ack = "ACK [2@0] {partition} partition does not exist\n";
-                write_all_chunked(w, ack.as_bytes(), chunk).await?;
+            {
+                let mut st = state.lock().await;
+                let target = unquote(rest);
+                if st.partitions.iter().any(|p| p == target) {
+                    st.current_partition = target.to_string();
+                    b"OK\n".to_vec()
+                } else {
+                    b"ACK [2@0] {partition} partition does not exist\n".to_vec()
+                }
             }
         }
         "update" => {
-            let mut st = state.lock().await;
-            st.update_paths.push(unquote(rest).to_string());
-            set_field(&mut st.status, "updating_db", "1");
-            write_all_chunked(w, b"updating_db: 1\nOK\n", chunk).await?;
+            {
+                let mut st = state.lock().await;
+                st.update_paths.push(unquote(rest).to_string());
+                set_field(&mut st.status, "updating_db", "1");
+                b"updating_db: 1\nOK\n".to_vec()
+            }
         }
         "rescan" => {
-            let mut st = state.lock().await;
-            st.rescan_paths.push(unquote(rest).to_string());
-            set_field(&mut st.status, "updating_db", "1");
-            write_all_chunked(w, b"scanning_db: 1\nOK\n", chunk).await?;
+            {
+                let mut st = state.lock().await;
+                st.rescan_paths.push(unquote(rest).to_string());
+                set_field(&mut st.status, "updating_db", "1");
+                b"scanning_db: 1\nOK\n".to_vec()
+            }
         }
         "playlistinfo" => {
-            let st = state.lock().await;
-            for item in &st.playlist {
-                write_fields(w, item, chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                for item in &st.playlist {
+                    buf.extend_from_slice(&fields_bytes(item));
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "lsinfo" => {
-            let st = state.lock().await;
-            write_fields(w, &st.lsinfo, chunk).await?;
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = fields_bytes(&st.lsinfo);
+                buf.extend_from_slice(b"OK\n");
+                buf
+            }
         }
         "list" => {
-            let st = state.lock().await;
-            write_fields(w, &st.list, chunk).await?;
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = fields_bytes(&st.list);
+                buf.extend_from_slice(b"OK\n");
+                buf
+            }
         }
         "search" => {
-            let st = state.lock().await;
-            for item in &st.search {
-                write_fields(w, item, chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                for item in &st.search {
+                    buf.extend_from_slice(&fields_bytes(item));
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "count" => {
-            let st = state.lock().await;
-            let rest = unquote(rest);
-            if rest.starts_with('(') {
-                // Filtered count: report the number of matching search results.
-                let n = filter_tag(rest)
-                    .map(|t| count_tagged(&st.search, t))
-                    .unwrap_or(st.search.len());
-                write_all_chunked(w, format!("songs: {n}\nplaytime: 0\n").as_bytes(), chunk)
-                    .await?;
-                write_all_chunked(w, b"OK\n", chunk).await?;
-            } else {
-                // Real MPD's `count` only accepts a filter expression; a bare word
-                // (e.g. `count playlist`) is rejected. Mirror the server so tests
-                // cannot rely on a form real MPD does not support.
-                write_all_chunked(
-                    w,
-                    b"ACK [2@0] {count} Incorrect number of filter arguments\n",
-                    chunk,
-                )
-                .await?;
+            {
+                let st = state.lock().await;
+                let rest = unquote(rest);
+                if rest.starts_with('(') {
+                    // Filtered count: report the number of matching search results.
+                    let n = filter_tag(rest)
+                        .map(|t| count_tagged(&st.search, t))
+                        .unwrap_or(st.search.len());
+                    format!("songs: {n}\nplaytime: 0\nOK\n").into_bytes()
+                } else {
+                    // Real MPD's `count` only accepts a filter expression; a bare
+                    // word (e.g. `count playlist`) is rejected.
+                    b"ACK [2@0] {count} Incorrect number of filter arguments\n".to_vec()
+                }
             }
         }
         "commands" => {
-            let st = state.lock().await;
-            for c in &st.commands {
-                write_all_chunked(w, format!("command: {c}\n").as_bytes(), chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                for c in &st.commands {
+                    buf.extend_from_slice(format!("command: {c}\n").as_bytes());
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "notcommands" => {
-            let st = state.lock().await;
-            for c in &st.not_commands {
-                write_all_chunked(w, format!("command: {c}\n").as_bytes(), chunk).await?;
+            {
+                let st = state.lock().await;
+                let mut buf = Vec::new();
+                for c in &st.not_commands {
+                    buf.extend_from_slice(format!("command: {c}\n").as_bytes());
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "idle" => {
-            let (kind, stray) = {
+            {
                 let mut st = state.lock().await;
                 let kind = if st.next_idle_change.is_empty() {
                     None
@@ -598,205 +654,214 @@ async fn handle_cmd(
                     Some(std::mem::take(&mut st.next_idle_change))
                 };
                 let stray = std::mem::take(&mut st.next_idle_stray);
-                (kind, stray)
-            };
-            if let Some(k) = kind {
-                write_all_chunked(w, format!("changed: {k}\n").as_bytes(), chunk).await?;
+                let mut buf = Vec::new();
+                if let Some(k) = kind {
+                    buf.extend_from_slice(format!("changed: {k}\n").as_bytes());
+                }
+                if !stray.is_empty() {
+                    buf.extend_from_slice(format!("{stray}\n").as_bytes());
+                }
+                buf.extend_from_slice(b"OK\n");
+                buf
             }
-            if !stray.is_empty() {
-                write_all_chunked(w, format!("{stray}\n").as_bytes(), chunk).await?;
-            }
-            write_all_chunked(w, b"OK\n", chunk).await?;
-            // Be gentle: avoid a hot idle loop in tests.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         "readpicture" | "albumart" => {
-            let st = state.lock().await;
-            match &st.art {
-                Some((bytes, mime)) => {
-                    let n = bytes.len();
-                    write_all_chunked(
-                        w,
-                        format!("size: {n}\ntype: {mime}\nbinary: {n}\n").as_bytes(),
-                        chunk,
-                    )
-                    .await?;
-                    // The payload itself is chunked too: `binary: N` must
-                    // reassemble across segment boundaries.
-                    write_all_chunked(w, bytes, chunk).await?;
-                    write_all_chunked(w, b"\nOK\n", chunk).await?;
-                }
-                None => {
-                    write_all_chunked(w, b"ACK [34@1] No such file or directory\n", chunk).await?;
+            {
+                let st = state.lock().await;
+                match &st.art {
+                    Some((bytes, mime)) => {
+                        let n = bytes.len();
+                        let mut buf = format!("size: {n}\ntype: {mime}\nbinary: {n}\n").into_bytes();
+                        buf.extend_from_slice(bytes);
+                        buf.extend_from_slice(b"\nOK\n");
+                        buf
+                    }
+                    None => b"ACK [34@1] No such file or directory\n".to_vec(),
                 }
             }
         }
         // MPD 0.22 removed the command_list_* commands; a real server
         // answers them with an "unknown command" ACK.
         "command_list_start" | "command_list_end" => {
-            write_all_chunked(
-                w,
-                format!("ACK [5@0] {{}} unknown command \"{name}\"\n").as_bytes(),
-                chunk,
-            )
-            .await?;
+            format!("ACK [5@0] {{}} unknown command \"{name}\"\n").into_bytes()
         }
         "add" => {
-            let mut st = state.lock().await;
-            let file = unquote(rest);
-            let id = st.next_id;
-            st.next_id += 1;
-            st.playlist.push(vec![
-                ("file".to_string(), file.to_string()),
-                ("Id".to_string(), id.to_string()),
-            ]);
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            {
+                let mut st = state.lock().await;
+                let file = unquote(rest);
+                let id = st.next_id;
+                st.next_id += 1;
+                st.playlist.push(vec![
+                    ("file".to_string(), file.to_string()),
+                    ("Id".to_string(), id.to_string()),
+                ]);
+                b"OK\n".to_vec()
+            }
         }
         "searchadd" => {
-            let mut st = state.lock().await;
-            let tag = filter_tag(unquote(rest));
-            let groups = st.search.clone();
-            let mut items = Vec::new();
-            for group in &groups {
-                if tag
-                    .map(|t| group.iter().any(|(k, _)| k == t))
-                    .unwrap_or(true)
-                {
-                    let mut item = group.clone();
-                    let id = st.next_id;
-                    st.next_id += 1;
-                    if let Some(pos) = item.iter().position(|(k, _)| k == "Id") {
-                        item[pos].1 = id.to_string();
-                    } else {
-                        item.push(("Id".to_string(), id.to_string()));
+            {
+                let mut st = state.lock().await;
+                let tag = filter_tag(unquote(rest));
+                let groups = st.search.clone();
+                let mut items = Vec::new();
+                for group in &groups {
+                    if tag
+                        .map(|t| group.iter().any(|(k, _)| k == t))
+                        .unwrap_or(true)
+                    {
+                        let mut item = group.clone();
+                        let id = st.next_id;
+                        st.next_id += 1;
+                        if let Some(pos) = item.iter().position(|(k, _)| k == "Id") {
+                            item[pos].1 = id.to_string();
+                        } else {
+                            item.push(("Id".to_string(), id.to_string()));
+                        }
+                        items.push(item);
                     }
-                    items.push(item);
                 }
+                st.playlist.append(&mut items);
+                b"OK\n".to_vec()
             }
-            st.playlist.append(&mut items);
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "clear" => {
-            state.lock().await.playlist.clear();
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            {
+                let mut st = state.lock().await;
+                st.playlist.clear();
+            }
+            b"OK\n".to_vec()
         }
         "delete" => {
-            let mut st = state.lock().await;
-            remove_range(&mut st.playlist, rest);
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            {
+                let mut st = state.lock().await;
+                remove_range(&mut st.playlist, rest);
+                b"OK\n".to_vec()
+            }
         }
         "deleteid" => {
-            let mut st = state.lock().await;
-            if let Ok(pos) = rest.parse::<usize>() {
-                if pos < st.playlist.len() {
-                    st.playlist.remove(pos);
-                }
-            }
-            write_all_chunked(w, b"OK\n", chunk).await?;
-        }
-        "moveid" => {
-            let mut st = state.lock().await;
-            if let Some((a, b)) = rest.split_once(' ') {
-                if let (Ok(from), Ok(to)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                    if from < st.playlist.len() {
-                        let item = st.playlist.remove(from);
-                        let to = to.min(st.playlist.len());
-                        st.playlist.insert(to, item);
+            {
+                let mut st = state.lock().await;
+                if let Ok(pos) = rest.parse::<usize>() {
+                    if pos < st.playlist.len() {
+                        st.playlist.remove(pos);
                     }
                 }
+                b"OK\n".to_vec()
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
+        }
+        "moveid" => {
+            {
+                let mut st = state.lock().await;
+                if let Some((a, b)) = rest.split_once(' ') {
+                    if let (Ok(from), Ok(to)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                        if from < st.playlist.len() {
+                            let item = st.playlist.remove(from);
+                            let to = to.min(st.playlist.len());
+                            st.playlist.insert(to, item);
+                        }
+                    }
+                }
+                b"OK\n".to_vec()
+            }
         }
         "move" => {
             // `move [start:]end pos`: move the exclusive range [start, end) so
-            // its first song lands at `pos`. The single-song form `move N pos`
-            // is the width-1 range [N, N+1). Mirrors MPD 0.23's
-            // playlist::MoveRange: the destination is validated against the
-            // queue length minus the moved block, then the range bounds.
-            let mut st = state.lock().await;
-            let mut parts = rest.split_whitespace();
-            let range = parts.next().unwrap_or("");
-            let pos = parts
-                .next()
-                .and_then(|p| p.parse::<usize>().ok())
-                .unwrap_or(0);
-            let (start, end) = match range.split_once(':') {
-                Some((a, b)) => (
-                    a.trim().parse::<usize>().unwrap_or(0),
-                    b.trim().parse::<usize>().unwrap_or(0),
-                ),
-                None => {
-                    let n = range.parse::<usize>().unwrap_or(0);
-                    (n, n + 1)
+            // its first song lands at `pos`.
+            {
+                let mut st = state.lock().await;
+                let mut parts = rest.split_whitespace();
+                let range = parts.next().unwrap_or("");
+                let pos = parts
+                    .next()
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let (start, end) = match range.split_once(':') {
+                    Some((a, b)) => (
+                        a.trim().parse::<usize>().unwrap_or(0),
+                        b.trim().parse::<usize>().unwrap_or(0),
+                    ),
+                    None => {
+                        let n = range.parse::<usize>().unwrap_or(0);
+                        (n, n + 1)
+                    }
+                };
+                let len = st.playlist.len();
+                let count = end.saturating_sub(start);
+                let error = if count > 0 && pos > len.saturating_sub(count) {
+                    Some(format!("Number too large: {pos}"))
+                } else if start >= len || end > len {
+                    Some("Bad song index".to_string())
+                } else {
+                    None
+                };
+                if let Some(msg) = error {
+                    let ack = format!("ACK [2@0] {{move}} {msg}\n");
+                    ack.into_bytes()
+                } else if start < end {
+                    let songs: Vec<FieldList> = st.playlist.drain(start..end).collect();
+                    st.playlist.splice(pos..pos, songs);
+                    b"OK\n".to_vec()
+                } else {
+                    // Empty range: MPD accepts it and changes nothing.
+                    b"OK\n".to_vec()
                 }
-            };
-            let len = st.playlist.len();
-            let count = end.saturating_sub(start);
-            let error = if count > 0 && pos > len.saturating_sub(count) {
-                Some(format!("Number too large: {pos}"))
-            } else if start >= len || end > len {
-                Some("Bad song index".to_string())
-            } else {
-                None
-            };
-            if let Some(msg) = error {
-                let ack = format!("ACK [2@0] {{move}} {msg}\n");
-                write_all_chunked(w, ack.as_bytes(), chunk).await?;
-            } else if start < end {
-                let songs: Vec<FieldList> = st.playlist.drain(start..end).collect();
-                st.playlist.splice(pos..pos, songs);
-                write_all_chunked(w, b"OK\n", chunk).await?;
-            } else {
-                // Empty range: MPD accepts it and changes nothing.
-                write_all_chunked(w, b"OK\n", chunk).await?;
             }
         }
         "play" => {
-            let mut st = state.lock().await;
-            if !rest.is_empty() {
-                if let Ok(pos) = rest.trim().parse::<usize>() {
-                    if pos < st.playlist.len() {
-                        st.currentsong = Some(st.playlist[pos].clone());
+            {
+                let mut st = state.lock().await;
+                if !rest.is_empty() {
+                    if let Ok(pos) = rest.trim().parse::<usize>() {
+                        if pos < st.playlist.len() {
+                            st.currentsong = Some(st.playlist[pos].clone());
+                        }
                     }
                 }
+                b"OK\n".to_vec()
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         "playid" => {
-            let mut st = state.lock().await;
-            if let Ok(id) = rest.trim().parse::<usize>() {
-                let id = id.to_string();
-                if let Some(item) = st
-                    .playlist
-                    .iter()
-                    .find(|item| item.iter().any(|(k, v)| k == "Id" && *v == id))
-                {
-                    st.currentsong = Some(item.clone());
+            {
+                let mut st = state.lock().await;
+                if let Ok(id) = rest.trim().parse::<usize>() {
+                    let id = id.to_string();
+                    if let Some(item) = st
+                        .playlist
+                        .iter()
+                        .find(|item| item.iter().any(|(k, v)| k == "Id" && *v == id))
+                    {
+                        st.currentsong = Some(item.clone());
+                    }
                 }
+                b"OK\n".to_vec()
             }
-            write_all_chunked(w, b"OK\n", chunk).await?;
         }
         // pause, stop, next, previous, seekcur, setvol, random, repeat,
         // single, consume, shuffle, and anything else: accept.
         _ => {
-            let _ = rest;
-            write_all_chunked(w, b"OK\n", chunk).await?;
+            b"OK\n".to_vec()
         }
-    }
+    };
+
+    write_all_chunked(w, &response, chunk).await?;
     let _ = w.flush().await;
+    // `idle` gets a gentle pause so tests don't hot-loop.
+    if name == "idle" {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     Ok(())
 }
 
-async fn write_fields(
-    w: &mut tokio::net::tcp::OwnedWriteHalf,
-    fields: &FieldList,
-    chunk: usize,
-) -> std::io::Result<()> {
+/// Build the wire bytes for one field list (`key: value\n` per field).
+/// Pure function — the lock is always released before these bytes are written.
+fn fields_bytes(fields: &FieldList) -> Vec<u8> {
+    let mut buf = Vec::new();
     for (k, v) in fields {
-        write_all_chunked(w, format!("{k}: {v}\n").as_bytes(), chunk).await?;
+        buf.extend_from_slice(format!("{k}: {v}\n").as_bytes());
     }
-    Ok(())
+    buf
 }
+
 
 /// Replace a `key: value` field in a field list, appending it if absent.
 fn set_field(fields: &mut FieldList, key: &str, value: &str) {
