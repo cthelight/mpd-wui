@@ -430,7 +430,7 @@ function navigate(route, replace = false) {
 //    (see `proofCount` above).
 
 // One owner per connection generation. The loop owns socket creation,
-// handshake timeout, stale-heartbeat timeout and backoff — callers that need
+// handshake timeout, stale-heartbeat timeout and redial — callers that need
 // the link re-established (resume, connectivity, network error) bump the
 // generation and restart the loop rather than each running their own check.
 //
@@ -442,20 +442,21 @@ function navigate(route, replace = false) {
 // wall clock: NTP re-syncs (common right after a phone unlocks and the
 // network re-establishes) can jump it backwards, which would freeze the
 // staleness checks on a link that is in fact dead.
-const HEARTBEAT_TIMEOUT_MS = 120_000;
+// Heartbeats arrive every 30s. A silent OPEN socket is reclaimed 40s after
+// the last beat: one beat plus margin, and much shorter than a user staring
+// at a green dot. The guard still checks every second, so the actual close
+// happens at ~40s rather than waiting out a slow 10s tick.
+const HEARTBEAT_TIMEOUT_MS = 40_000;
 // A handshake that never completes means the network is half-up — common
-// right after a phone wakes from lock. Give up and back off rather than
+// right after a phone wakes from lock. Give up after 5s rather than
 // waiting on the browser's own (much longer) TCP timeout.
-const CONNECT_TIMEOUT_MS = 15_000;
-const GUARD_INTERVAL_MS = 10_000;
-// Resume threshold: one missed 30s beat plus margin. The guard's 120s is
-// deliberately slow for a link observed mid-session, but far too slow after
-// a lock: a socket that died silently during a short lock would keep the UI
-// looking alive (green dot, interpolated progress) for up to two minutes.
+const CONNECT_TIMEOUT_MS = 5_000;
+const GUARD_INTERVAL_MS = 1_000;
+// At resume, anything older than one missed beat is treated as dead.
 // A link that truly survived the freeze shows a recent beat — heartbeats
-// received while hidden are dispatched on resume — so anything older gets
-// replaced; one wasted handshake beats two minutes of dead UI.
-const RESUME_STALE_MS = 45_000;
+// received while hidden are dispatched on resume — so the guard never sees
+// a false stale link on a genuinely healthy socket.
+const RESUME_STALE_MS = 35_000;
 
 let socket = null; // The live socket; null while it is dead or abandoned
 let generation = 0; // Bumped on every restart; guards the loop's handlers
@@ -507,7 +508,6 @@ function dial() {
   // at any time — stale generation checks make the old callbacks no-ops.
   generation += 1;
   const gen = generation;
-  let attempts = 0;
 
   const old = socket;
   if (old) {
@@ -533,10 +533,9 @@ function dial() {
   } catch {
     // Synchronous construction failure must not kill the loop — same
     // contract as every other transient failure.
-    attempts += 1;
     setTimeout(() => {
       if (gen === generation) dial();
-    }, Math.min(750 * 2 ** (attempts - 1), 10_000));
+    }, 0);
     return;
   }
   socket = ws;
@@ -562,7 +561,6 @@ function dial() {
   ws.onopen = () => {
     if (gen !== generation) return;
     lastBeat = performance.now();
-    attempts = 0;
     // A successful handshake is direct evidence the network just came up —
     // TCP connected and the HTTP upgrade completed. Reset the re-probe
     // ladder so failures right after the wake retry tight (2s) instead of
@@ -595,12 +593,11 @@ function dial() {
     guard = null;
     socket = null;
     // The link dropped. MPD state is unknown until we reach the server again
-    // (the next onopen probes); surface that now, then back off and redial.
+    // (the next onopen probes); surface that now, then redial immediately.
     setMpd(false, "Lost connection to mpd-wui");
-    attempts += 1;
     setTimeout(() => {
       if (gen === generation) dial();
-    }, Math.min(750 * 2 ** (attempts - 1), 10_000));
+    }, 0);
   };
 }
 
@@ -612,9 +609,7 @@ function dial() {
 //   probe as a canary. Its failure path reclaims the socket through the
 //   network-error hook below, and any other failure raises the banner (which
 //   retries on the ladder).
-// - Anything else (dead, CONNECTING outstayed, stale): redial now. The
-//   backoff delay exists to space retries against a dead server; a wake
-//   just proved we can reach it.
+// - Anything else (dead, CONNECTING outstayed, stale): redial now.
 function wakeUp() {
   syncWakeLock(state.snapshot?.status?.state === "play");
   if (socket && socket.readyState === WebSocket.OPEN && performance.now() - lastBeat <= RESUME_STALE_MS) {

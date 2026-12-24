@@ -31,7 +31,7 @@ test("wake after more than RESUME_STALE_MS redials", async () => {
   const app = await createApp();
   app.openCurrent();
   await app.advance(100);
-  await app.advance(50_000); // 50s since the beat (> 45s resume threshold)
+  await app.advance(36_000); // 36s since the beat (> 35s resume threshold)
   app.unlock();
   await app.advance(100);
   assert.equal(app.sockets.length, 2);
@@ -39,9 +39,9 @@ test("wake after more than RESUME_STALE_MS redials", async () => {
 
 test("handshake that never completes is abandoned and redialed", async () => {
   const app = await createApp();
-  // Socket stays CONNECTING; the guard must close it after ~15s+.
-  await app.advance(20_000);
-  await app.advance(1_000); // backoff (750ms first rung)
+  // Socket stays CONNECTING; the guard must close it after ~5s+.
+  await app.advance(6_000); // guard closes at ~5s
+  await app.advance(1_000); // immediate redial
   assert.equal(app.sockets.length, 2);
   app.assertNoLeaks();
   assert.deepEqual(app.errors, []);
@@ -50,7 +50,7 @@ test("handshake that never completes is abandoned and redialed", async () => {
 test("a silent OPEN socket is closed by the guard after the heartbeat timeout", async () => {
   const app = await createApp();
   app.openCurrent();
-  await app.advance(130_000); // guard ticks at 10s cadence; 130s > 120s
+  await app.advance(41_000); // guard ticks at 1s cadence; 41s > 40s
   await app.advance(1_000);
   assert.equal(app.sockets.length, 2);
   app.assertNoLeaks();
@@ -66,13 +66,13 @@ test("network-level failure during a wake probe reclaims the socket", async () =
   assert.equal(app.sockets.length, 2);
 });
 
-test("server close surfaces the outage and backs off, then redials", async () => {
+test("server close surfaces the outage and redials immediately", async () => {
   const app = await createApp();
   app.openCurrent();
   await app.advance(100);
   app.closeCurrent();
   assert.equal(app.sockets.length, 1);
-  await app.advance(1_000); // first backoff rung: 750ms
+  await app.advance(1_000); // immediate redial
   assert.equal(app.sockets.length, 2);
   app.assertNoLeaks();
 });
@@ -130,7 +130,7 @@ test("multiple close/open cycles stay leak-free", async () => {
   await app.advance(100);
   for (let i = 0; i < 10; i++) {
     app.closeCurrent();
-    await app.advance(1_000); // backoff + redial
+    await app.advance(1_000); // immediate redial
     app.openCurrent();
     await app.advance(100);
   }
