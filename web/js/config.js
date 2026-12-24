@@ -18,4 +18,4 @@ export const config = {
 // without guessing whether the browser served current JS (assets were cached
 // for up to ten minutes before debug builds went no-cache — "I think the new
 // code was running" was unfalsifiable until this existed).
-export const UI_BUILD = "3faaaae";
+export const UI_BUILD = "d9253e3";
