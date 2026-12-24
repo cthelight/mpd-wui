@@ -272,8 +272,9 @@ clippy: ## Run Clippy with warnings denied
 	cargo clippy --workspace --all-targets -- -D warnings
 
 .PHONY: test
-test: ## Run JavaScript syntax checks and Rust tests
+test: ## Run JavaScript syntax checks, mobile-machinery tests and Rust tests
 	@for f in web/js/*.js; do node --check "$$f"; done
+	node --test web/tests/mobile.test.mjs
 	cargo test --workspace
 
 .PHONY: run

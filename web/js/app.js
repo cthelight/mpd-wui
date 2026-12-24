@@ -461,6 +461,7 @@ let socket = null; // The live socket; null while it is dead or abandoned
 let generation = 0; // Bumped on every restart; guards the loop's handlers
 let lastBeat = 0; // When the current socket last sent anything
 let wsOpenedAt = 0; // When the current socket was created (handshake cap)
+let guard = null; // Interval id for the live socket's guard; cleared immediately on abandon
 
 function dispatchMessage(data) {
   let message;
@@ -514,6 +515,10 @@ function dial() {
     old.onmessage = null;
     old.onclose = null;
     old.onerror = null;
+    if (guard !== null) {
+      clearInterval(guard);
+      guard = null;
+    }
     try {
       old.close();
     } catch {
@@ -539,11 +544,12 @@ function dial() {
   lastBeat = wsOpenedAt;
 
   // One guard for THIS socket: close it on a stale beat or an outstayed
-  // handshake. The guard self-cleans on generation change, so an abandoned
-  // socket never leaks an interval.
-  const guard = setInterval(() => {
+  // handshake. dial() clears it immediately on abandonment, so an abandoned
+  // socket never leaves an interval ticking.
+  guard = setInterval(() => {
     if (gen !== generation) {
       clearInterval(guard);
+      guard = null;
       return;
     }
     if (ws.readyState === WebSocket.OPEN && performance.now() - lastBeat > HEARTBEAT_TIMEOUT_MS) {
@@ -586,6 +592,7 @@ function dial() {
   ws.onclose = () => {
     if (gen !== generation) return;
     clearInterval(guard);
+    guard = null;
     socket = null;
     // The link dropped. MPD state is unknown until we reach the server again
     // (the next onopen probes); surface that now, then back off and redial.
