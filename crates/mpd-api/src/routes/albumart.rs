@@ -13,6 +13,11 @@ use super::param;
 
 const ART_CACHE_CONTROL: &str = "public, max-age=3600";
 
+/// Upper bound on the art URI: the uri is interpolated into the cache key
+/// and into the MPD protocol, so it must stay well under the protocol's
+/// practical line cap.
+const MAX_URI_LEN: usize = 4096;
+
 pub async fn albumart(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -24,6 +29,9 @@ pub async fn albumart(
     // any I/O happens.
     if uri.contains(['\n', '\r']) {
         return Err(ApiError::bad_request("uri contains a newline"));
+    }
+    if uri.len() > MAX_URI_LEN {
+        return Err(ApiError::bad_request("uri too long"));
     }
     let key = format!("art:{uri}");
     let if_none_match = headers
@@ -61,15 +69,23 @@ fn art_response(value: Bytes, etag: &str, mime: &str) -> Response {
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(
         header::CACHE_CONTROL,
-        ART_CACHE_CONTROL.parse().expect("valid header"),
+        ART_CACHE_CONTROL
+            .parse()
+            .unwrap_or_else(|_| HeaderValue::from_static("no-cache")),
     );
-    headers.insert(header::ETAG, etag.parse().expect("valid etag"));
+    headers.insert(
+        header::ETAG,
+        etag.parse().unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+    );
     (headers, value).into_response()
 }
 
 fn not_modified(etag: &str) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::ETAG, etag.parse().expect("valid etag"));
+    headers.insert(
+        header::ETAG,
+        etag.parse().unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+    );
     (StatusCode::NOT_MODIFIED, headers).into_response()
 }
 

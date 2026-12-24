@@ -129,7 +129,7 @@ fn html_escape(text: &str) -> String {
 fn asset_bytes(file: &rust_embed::EmbeddedFile, path: &str) -> Bytes {
     #[cfg(not(debug_assertions))]
     {
-        let mut cache = ASSET_BYTES.lock().expect("asset cache lock poisoned");
+        let mut cache = ASSET_BYTES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bytes) = cache.get(path) {
             return bytes.clone();
         }

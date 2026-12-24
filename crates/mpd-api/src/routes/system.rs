@@ -54,10 +54,11 @@ pub async fn set_partition(
     body: Result<Json<PartitionReq>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let req = json_body(body)?;
-    if req.name.trim().is_empty() {
+    let name = req.name.trim();
+    if name.is_empty() {
         return Err(ApiError::bad_request("partition name must not be empty"));
     }
-    state.client.set_partition(&req.name).await?;
+    state.client.set_partition(name).await?;
     let _ = state.client.refresh().await;
     Ok(StatusCode::NO_CONTENT)
 }

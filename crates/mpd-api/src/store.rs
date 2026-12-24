@@ -22,6 +22,11 @@ struct Entry {
     loaded_at: Instant,
 }
 
+/// Bound on the very first load. The command timeout (60s default) is the
+/// hard ceiling; this is slightly lower so the API answers with a clear error
+/// instead of hanging on it.
+const FIRST_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// In-process library cache.
 ///
 /// Memory note: a background refresh briefly holds two snapshots — the stale
@@ -49,7 +54,9 @@ impl LibraryStore {
 
     /// Return the library snapshot. A fresh snapshot is served from memory; a
     /// stale one is served *and* refreshed in the background; the first load
-    /// (no stale data to serve) waits for the dump.
+    /// (no stale data to serve) waits for the dump, bounded by
+    /// [`FIRST_LOAD_TIMEOUT`] so a wedged server surfaces an error quickly
+    /// instead of hanging the request on the command timeout.
     pub async fn get(self: &Arc<Self>, client: &MpdClient) -> anyhow::Result<Arc<LibraryIndex>> {
         if let Some(entry) = self.current() {
             if entry.loaded_at.elapsed() < self.ttl {
@@ -65,7 +72,9 @@ impl LibraryStore {
             // waited for the guard.
             return Ok(entry.index);
         }
-        let songs = client.library().await?;
+        let songs = tokio::time::timeout(FIRST_LOAD_TIMEOUT, client.library())
+            .await
+            .map_err(|_| anyhow::anyhow!("library load timed out after {FIRST_LOAD_TIMEOUT:?}"))??;
         let index = Arc::new(LibraryIndex::build(songs));
         self.store(index.clone());
         Ok(index)
@@ -73,7 +82,11 @@ impl LibraryStore {
 
     /// Drop the cached snapshot (called when the MPD database changes).
     pub fn invalidate(&self) {
-        *self.data.write().expect("library store poisoned") = None;
+        // A poisoned lock (a thread that panicked while holding it) still
+        // yields the data; ignoring the poison keeps a background refresh
+        // from panicking a request handler over a past panic.
+        let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        *data = None;
     }
 
     /// Re-dump the library in the background, single-flighted. Failures keep
@@ -98,11 +111,11 @@ impl LibraryStore {
     }
 
     fn current(&self) -> Option<Entry> {
-        self.data.read().expect("library store poisoned").clone()
+        self.data.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn store(&self, index: Arc<LibraryIndex>) {
-        *self.data.write().expect("library store poisoned") = Some(Entry {
+        *self.data.write().unwrap_or_else(|e| e.into_inner()) = Some(Entry {
             index,
             loaded_at: Instant::now(),
         });
@@ -121,7 +134,7 @@ impl LibraryStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

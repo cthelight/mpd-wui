@@ -1,6 +1,7 @@
 //! Integration tests for the container health story: the `/api/health`
 //! liveness endpoint and the `healthcheck` subcommand the image's
 //! HEALTHCHECK runs (a scratch image has no shell or curl to probe with).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

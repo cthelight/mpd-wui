@@ -256,6 +256,10 @@ impl LibraryIndex {
             .into_iter()
             .map(|(name, (is_album_artist, song_indices))| ArtistEntry {
                 name,
+                // Key reflects *which* drill the entity was indexed under:
+                // when a name is both an artist and an album artist its drill
+                // key is "albumartist" (the dedicated album-drill path is the
+                // one that disambiguates it).
                 key: if is_album_artist {
                     "albumartist"
                 } else {
@@ -541,6 +545,7 @@ pub fn search(index: &LibraryIndex, query: &Query, limit: usize) -> Vec<SearchHi
         None => subset
             .unwrap_or_else(|| (0..index.len()).collect())
             .into_iter()
+            .take(limit)
             .map(|i| SearchHit::Track {
                 song: index.songs[i].clone(),
                 score: 0,
@@ -575,7 +580,7 @@ fn track_haystack(song: &Song) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

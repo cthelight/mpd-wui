@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use mpd_client::MpdClient;
 
 use crate::AppState;
-use crate::dto::{AddPosition, AddReq, MoveReq, QueueTarget, RemoveReq};
+use crate::dto::{AddPosition, AddReq, MoveReq, QueueTarget, RemoveReq, MAX_TARGETS};
 use crate::error::ApiError;
 
 use super::json_body;
@@ -16,6 +16,15 @@ pub async fn add(
     body: Result<Json<AddReq>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let req = json_body(body)?;
+    if req.targets.is_empty() {
+        return Err(ApiError::bad_request("nothing to add"));
+    }
+    if req.targets.len() > MAX_TARGETS {
+        return Err(ApiError::bad_request(format!(
+            "too many targets: {} (max {MAX_TARGETS})",
+            req.targets.len()
+        )));
+    }
     tracing::debug!(
         targets = ?req.targets,
         play = req.play,

@@ -83,6 +83,10 @@ pub enum AddPosition {
     End,
 }
 
+/// Upper bound on one `AddReq`: each target costs validate + add commands, so
+/// an unbounded list is a server-side resource amplifier.
+pub const MAX_TARGETS: usize = 100;
+
 #[derive(Debug, Deserialize)]
 pub struct AddReq {
     pub targets: Vec<QueueTarget>,
@@ -140,6 +144,7 @@ pub struct PartitionsResp {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

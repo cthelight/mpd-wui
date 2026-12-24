@@ -84,7 +84,7 @@ impl Cache {
 
     /// A cached art hit, or `None` when absent or expired.
     pub fn get_art(&self, key: &str) -> Option<CacheHit> {
-        let mut entries = self.entries.lock().expect("cache lock poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.map.get(key)?;
         if Instant::now() >= entry.expires {
             entries.remove(key);
@@ -108,7 +108,7 @@ impl Cache {
             etag: etag.clone(),
             mime: Some(mime.to_string()),
         };
-        let mut entries = self.entries.lock().expect("cache lock poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.map.contains_key(key) {
             entries.touch(key);
         } else {
@@ -129,7 +129,7 @@ impl Cache {
 
     /// Drop every entry (used when the MPD database changes).
     pub fn clear(&self) {
-        let mut entries = self.entries.lock().expect("cache lock poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.map.clear();
         entries.order.clear();
     }
@@ -148,7 +148,7 @@ fn etag_for(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

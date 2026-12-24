@@ -5,6 +5,7 @@
 //! arrived. Nothing in the test suite runs the binary, so the gates could
 //! not see it — the first Docker smoke test did. This test keeps the
 //! binary alive past the cap and requires it to still be running.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::Stdio;
 use std::time::Duration;

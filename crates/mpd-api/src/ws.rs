@@ -189,7 +189,7 @@ pub fn encode_event(event: &MpdEvent) -> Option<serde_json::Value> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use mpd_client::Status;

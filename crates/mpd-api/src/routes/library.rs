@@ -26,9 +26,18 @@ pub async fn browse(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Browse>, ApiError> {
     let path = params.get("path").map(String::as_str).unwrap_or("");
-    Ok(Json(
-        state.client.lsinfo(normalize_browse_path(path)).await?,
-    ))
+    let normalized = normalize_browse_path(path);
+    // Reject traversal segments locally (MPD would reject them too, but a
+    // clean 400 here avoids a round trip): browse paths are relative to the
+    // music root, so `..` has no legitimate use.
+    if normalized
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .any(|s| s == "..")
+    {
+        return Err(ApiError::bad_request("path must not contain '..' segments"));
+    }
+    Ok(Json(state.client.lsinfo(normalized).await?))
 }
 
 /// MPD treats a leading `/` as an absolute filesystem path (which it rejects
@@ -64,6 +73,11 @@ const SEARCH_FIELDS: &[(&str, Field)] = &[
     ("composer", Field::Composer),
     ("date", Field::Date),
 ];
+
+/// Upper bound on a single search response: the exact-collection drill-down
+/// returns every matching track, which on a large library is huge, so the cap
+/// applies to both paths.
+const MAX_LIMIT: usize = 500;
 
 /// Enabled result kinds for a free-text search, from `?kinds=` (a comma list of
 /// `artist`, `album`, `track`). Absent means all enabled; present means exactly
@@ -118,6 +132,7 @@ pub async fn search(
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|l| *l > 0)
+        .map(|l| l.min(MAX_LIMIT))
         .unwrap_or(search::DEFAULT_LIMIT);
     let library = state.library.get(&state.client).await?;
     Ok(Json(search::search(&library, &query, limit)))

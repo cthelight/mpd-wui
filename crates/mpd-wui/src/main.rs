@@ -89,7 +89,11 @@ async fn main() -> anyhow::Result<()> {
     // abandoned anyway, and an exit call cannot be held up by connection
     // tasks that outlive the serve future.
     let shutdown = async {
-        shutdown_signal().await;
+        // A signal-setup failure is logged and the server runs without an
+        // explicit shutdown path rather than killing the process at startup.
+        if let Err(e) = shutdown_signal().await {
+            tracing::error!(%e, "signal setup failed; running without graceful shutdown");
+        }
         tracing::info!("shutdown signal received; draining in-flight requests");
         tokio::spawn(async {
             tokio::time::sleep(SHUTDOWN_DRAIN).await;
@@ -115,19 +119,20 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 /// `docker stop` sends SIGTERM (not SIGINT), so both must be handled for the
 /// container to exit gracefully within its stop grace period instead of being
 /// force-killed.
-async fn shutdown_signal() {
+async fn shutdown_signal() -> anyhow::Result<()> {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("failed to install SIGTERM handler");
-
-    #[cfg(unix)]
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate.recv() => {}
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("install SIGTERM handler")?;
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate.recv() => {}
+        }
     }
     #[cfg(not(unix))]
-    ctrl_c.await.expect("failed to listen for SIGINT");
+    ctrl_c.await.context("listen for SIGINT")?;
+    Ok(())
 }
 
 /// Deadline for the health probe's single attempt. Docker's `--timeout` (5s)

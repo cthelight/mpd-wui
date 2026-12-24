@@ -963,6 +963,11 @@ async fn within<T>(
 
 /// Read a full response (text, or text + inline binary) up to and including
 /// `OK`/`ACK`. Returns the raw bytes.
+/// Header lines are also capped: `read_response` otherwise reads a single
+/// never-terminating line into an unbounded `String`. Protocol lines are
+/// tiny (tag lines, status lines); 8 KiB is generous headroom.
+const MAX_LINE: usize = 8192;
+
 ///
 /// `max_binary` bounds the `binary:` payload a single response may declare:
 /// the length line is server-controlled, so without a cap a malformed or
@@ -981,6 +986,12 @@ async fn read_response<R: AsyncBufReadExt + Unpin>(
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "connection closed",
+            ));
+        }
+        if line.len() > MAX_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "header line exceeds limit",
             ));
         }
         buf.extend_from_slice(line.as_bytes());

@@ -1,5 +1,5 @@
 //! End-to-end tests for `mpd-client` against an in-process [`mpd_mock::MockMpd`].
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;
 

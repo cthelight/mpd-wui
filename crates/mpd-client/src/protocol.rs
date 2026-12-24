@@ -496,7 +496,7 @@ pub fn build_search_filters(pairs: &[(&str, &str)], op: &str) -> String {
     }
     match clauses.len() {
         0 => String::new(),
-        1 => clauses.pop().expect("single clause"),
+        1 => clauses.into_iter().next().unwrap_or_default(),
         _ => format!("({})", clauses.join(" AND ")),
     }
 }
@@ -531,7 +531,7 @@ pub fn list_command(tag: &str, artist: Option<&str>, albumartist: Option<&str>) 
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
