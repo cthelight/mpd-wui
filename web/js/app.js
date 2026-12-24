@@ -22,6 +22,35 @@ const state = {
   lastSync: 0,
 };
 
+// Screen wake lock: the app is built around media playback, and a phone
+// screen turning off during a song wastes the playback. Request the lock while
+// playing; release when paused/stopped. Best-effort — the API is not universal
+// and locking while hidden can fail, so failures are swallowed and retried on
+// resume.
+let wakeLock = null;
+async function syncWakeLock(playing) {
+  if (!playing) {
+    if (wakeLock) {
+      try {
+        wakeLock.release();
+      } catch {
+        // Already released.
+      }
+      wakeLock = null;
+    }
+    return;
+  }
+  if (wakeLock || !("wakeLock" in navigator)) return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release", () => {
+      wakeLock = null;
+    });
+  } catch {
+    wakeLock = null;
+  }
+}
+
 const viewEl = document.getElementById("view");
 const miniEl = document.getElementById("minibar");
 const connEl = document.querySelector(".conn");
@@ -247,7 +276,14 @@ mountedViews.push(miniView);
 
 function renderSnapshot() {
   if (!state.snapshot) return;
-  mountedViews.forEach((view) => view.update(state.snapshot));
+  for (const view of mountedViews) {
+    try {
+      view.update(state.snapshot);
+    } catch (err) {
+      // A view must not take down the snapshot stream for every other view.
+      console.error("view update failed", err);
+    }
+  }
 }
 
 const announceEl = document.getElementById("np-announce");
@@ -259,9 +295,11 @@ function setSnapshot(snapshot) {
   state.snapshot = snapshot;
   state.lastSync = performance.now();
   renderSnapshot();
+  syncWakeLock(snapshot?.status?.state === "play");
   const song = snapshot?.song;
   const name = song?.title || (song?.file ? song.file.split("/").pop() : "");
-  document.title = name ? `${name} · ${config.appTitle}` : config.appTitle;
+  const shortName = name.length > 60 ? name.slice(0, 60) + "…" : name;
+  document.title = shortName ? `${shortName} · ${config.appTitle}` : config.appTitle;
 
   // Only announce when the song itself changes — status snapshots arrive on
   // every play/pause/seek, and repeating the same title would be noise.
@@ -614,6 +652,7 @@ setInterval(() => {
 //   hook below, and any other failure raises the banner (which retries).
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
+  syncWakeLock(state.snapshot?.status?.state === "play");
   if (!ws) {
     retryNow();
     return;
@@ -636,11 +675,17 @@ document.addEventListener("visibilitychange", () => {
 // is almost certainly dead, so replace it; if we were mid-backoff, retry now
 // instead of sleeping out the delay.
 window.addEventListener("online", () => {
-  if (ws?.readyState === WebSocket.OPEN) {
-    reconnectNow();
-  } else if (!ws) {
+  if (!ws) {
     retryNow();
+    return;
   }
+  if (ws.readyState === WebSocket.OPEN && !connectionStale(RESUME_STALE_MS)) {
+    // A fresh link survived the outage; probe as a canary instead of
+    // tearing it down.
+    probeMpd();
+    return;
+  }
+  reconnectNow();
 });
 
 // The API layer reports network-level failures (fetch rejected before any
@@ -718,6 +763,18 @@ tablist?.addEventListener("keydown", (event) => {
 document.querySelector(".wordmark")?.addEventListener("click", () => {
   navigate({ view: "nowplaying" });
 });
+
+// Mobile keyboard: 100dvh already shrinks #app to the visible viewport; this
+// only makes sure the focused field stays visible (the browser may not scroll
+// a programmatic focus when the keyboard opens).
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", () => {
+    const el = document.activeElement;
+    if (el && !el.closest(".topbar, .minibar") && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  });
+}
 
 // Skip link: focus the main region so keyboard users do not have to tab
 // through the whole topbar. A button (not href="#view") because the hash is
@@ -851,7 +908,13 @@ loadInitial();
 connect();
 
 setInterval(() => {
-  if (!state.snapshot) return;
+  if (document.hidden || !state.snapshot) return;
   const elapsed = interpolatedElapsed();
-  mountedViews.forEach((view) => view.progress(elapsed));
+  for (const view of mountedViews) {
+    try {
+      view.progress(elapsed);
+    } catch (err) {
+      console.error("view progress failed", err);
+    }
+  }
 }, 250);

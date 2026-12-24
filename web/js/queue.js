@@ -18,10 +18,16 @@ function artist(song) {
   return song.artist || song.albumartist || "";
 }
 
+/// Escape a value for use inside a double-quoted CSS attribute selector:
+/// backslash-escapes `\\` and `"`. Values are raw (post innerHTML parse).
+function cssAttrValue(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 function rowHtml(song, index, currentId, total) {
   const isCurrent = currentId != null && song.id == currentId;
   return `
-    <li class="queue-row${isCurrent ? " current" : ""}" data-id="${song.id ?? ""}" data-index="${index}">
+    <li class="queue-row${isCurrent ? " current" : ""}" data-id="${escapeHtml(String(song.id ?? ""))}" data-index="${escapeHtml(String(index))}" role="button" tabindex="0" aria-label="${escapeHtml(title(song))}">
       <button class="queue-handle" type="button" title="Drag to reorder">${icon("grip", 16)}</button>
       <span class="queue-index">${index + 1}</span>
       <button class="row-btn" data-row-act="play" title="Play" aria-label="Play">${icon("play", 16)}</button>
@@ -111,8 +117,8 @@ export function mountQueue(container, state, navigate) {
 
   function restoreFocus(saved) {
     if (!saved) return;
-    const byId = saved.id !== "" ? list.querySelector(`.queue-row[data-id="${saved.id}"]`) : null;
-    const row = byId || list.querySelector(`.queue-row[data-index="${saved.index}"]`);
+    const byId = saved.id !== "" ? list.querySelector(`.queue-row[data-id="${cssAttrValue(saved.id)}"]`) : null;
+    const row = byId || list.querySelector(`.queue-row[data-index="${cssAttrValue(saved.index)}"]`);
     if (!row) return;
     const target =
       saved.act === "handle"
@@ -217,7 +223,7 @@ export function mountQueue(container, state, navigate) {
     if (was && id != null && was.dataset.id === String(id)) return false;
     if (was) was.classList.remove("current");
     if (id == null) return false;
-    const row = list.querySelector(`.queue-row[data-id="${id}"]`);
+    const row = list.querySelector(`.queue-row[data-id="${cssAttrValue(id)}"]`);
     if (!row) return false;
     row.classList.add("current");
     return true;
@@ -322,6 +328,30 @@ export function mountQueue(container, state, navigate) {
       const body = rawId !== "" ? { id: Number(rawId), clear } : { position: index, clear };
       post("/play", body).catch((err) => toast(err?.message || String(err)));
     }
+  });
+
+  // Keyboard: Enter/Space on a focused row play it (plain click = play).
+  // Buttons inside the row keep their own keys; only the row itself acts.
+  list.addEventListener("keydown", (event) => {
+    if (event.target.closest("[data-row-act], .queue-handle")) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const row = event.target.closest(".queue-row");
+    if (!row) return;
+    event.preventDefault();
+    const id = Number(row.dataset.id);
+    const index = Number(row.dataset.index);
+    const rawId = row.dataset.id;
+    const clear = event.shiftKey;
+    const body = rawId !== "" ? { id: Number(rawId), clear } : { position: index, clear };
+    post("/play", body).catch((err) => toast(err?.message || String(err)));
+  });
+
+  // Drag rects are cached per scroll; rotation/resize can break them without
+  // a scroll change, so invalidate on either.
+  window.addEventListener("resize", invalidateRects);
+  window.addEventListener("orientationchange", () => {
+    invalidateRects();
+    setTimeout(invalidateRects, 100);
   });
 
   container.querySelector("[data-queue-act=shuffle]").addEventListener("click", async () => {

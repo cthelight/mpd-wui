@@ -202,7 +202,7 @@ export function mountSettings(container) {
             class="toggle"
             type="checkbox"
             role="switch"
-            data-output-id="${output.id}"
+            data-output-id="${escapeHtml(String(output.id))}"
             aria-label="${output.enabled ? "Disable" : "Enable"} ${escapeHtml(output.name)}"
             ${output.enabled ? "checked" : ""}
             ${canControl ? "" : "disabled"}
@@ -291,9 +291,17 @@ export function mountSettings(container) {
     refreshButtons();
   }
 
+  function pollActive() {
+    // Poll only while the settings view is visible: the pane stays
+    // mounted, so an idle background interval would fetch /status forever.
+    return !container.hidden && !document.hidden;
+  }
+
   function startPolling() {
     if (pollTimer) return;
+    if (!pollActive()) return;
     pollTimer = setInterval(async () => {
+      if (!pollActive()) return;
       try {
         update(await get("/status"));
       } catch {
@@ -370,6 +378,11 @@ export function mountSettings(container) {
       toast(err?.message || String(err));
       button.disabled = false;
     }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopPolling();
+    else if (updating) startPolling();
   });
 
   refresh();
