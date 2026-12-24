@@ -114,6 +114,19 @@ use) and rely on `MPD_PASSWORD` for the MPD bridge itself.
 
 Shortcuts are ignored while typing in form fields.
 
+## Deployment and security
+
+The web UI is **unauthenticated and unencrypted**: it has no login, no TLS
+and no allowlist. It is designed to live on a trusted LAN (or behind a TLS
+terminator you control) with access limited to trusted devices — the same
+boundary the MPD server itself runs under. Do not expose it directly to the
+internet or to untrusted networks; any client that can reach the port can
+play/stop, change volume, enable outputs, or switch partitions. If you need
+protection, put a reverse proxy with TLS and authentication in front of it.
+
+The MPD server password (`MPD_PASSWORD`) authenticates the bridge to MPD —
+it does not authenticate UI clients.
+
 ## Docker
 
 Build and run against an MPD server on the Docker host:
