@@ -133,7 +133,7 @@ function setMpd(up, message) {
     }
     reprobeDelayMs = REPROBE_START_MS;
   } else {
-    bannerMsg.textContent = message || "MPD is unreachable";
+    if (bannerMsg) bannerMsg.textContent = message || "MPD is unreachable";
     bannerEl.hidden = false;
     scheduleReprobe();
   }
@@ -402,18 +402,20 @@ function navigate(route, replace = false) {
 // because this page never sends anything on it (the stream is server→client)
 // and protocol-level pings are answered below JavaScript. That used to leave
 // the app sitting on a dead socket after unlock — "permanently disconnected"
-// until a manual reload. Mechanisms covering the gap:
+// until a manual reload.
+//
+// The liveness layer below covers the gap with one loop per connection
+// generation and one entry point (`dial`). The pieces it relies on:
 //
 // 1. The server sends an app-level `heartbeat` message every 30s (see
 //    crates/mpd-api/src/ws.rs), so link freshness is measurable in JS.
-// 2. A watchdog checks that freshness while the page is visible, and gives up
-//    on handshakes that never complete (network half-up after wake).
-// 3. `visibilitychange`/`online` run the same checks immediately when the
-//    page returns to the foreground or connectivity comes back; the resume
-//    path uses a much shorter staleness threshold than the watchdog, because
-//    after a lock of any length a dead socket must not keep the UI looking
-//    alive (see RESUME_STALE_MS below).
-// 4. Any network-level API failure reclaims the socket outright (see the
+// 2. A per-socket guard closes it on a stale beat or an outstayed handshake
+//    (network half-up after wake).
+// 3. `visibilitychange`/`online` wake up immediately on unlock/connectivity
+//    return and redial with a much shorter staleness threshold than the
+//    guard, because after a lock of any length a dead socket must not keep
+//    the UI looking alive (see RESUME_STALE_MS below).
+// 4. A network-level API failure reclaims the socket outright (see the
 //    `setNetworkErrorHook` registration below): the HTTP path and the
 //    WebSocket ride the same origin and path, so a failed fetch while the
 //    socket reports OPEN is proof the socket is a zombie.
@@ -427,266 +429,200 @@ function navigate(route, replace = false) {
 //    instead of re-probing through an HTTP path that may be the broken part
 //    (see `proofCount` above).
 
-let wsAttempts = 0;
-let ws = null; // Current socket; null while disconnected and awaiting retry
-let wsGeneration = 0; // Bumped whenever a socket is abandoned; guards its handlers
+// One owner per connection generation. The loop owns socket creation,
+// handshake timeout, stale-heartbeat timeout and backoff — callers that need
+// the link re-established (resume, connectivity, network error) bump the
+// generation and restart the loop rather than each running their own check.
+//
+// A silently dead socket is found two ways: the per-socket guard closes it
+// (stale beat, outstayed handshake), and wake/online handlers redial
+// immediately rather than waiting out the guard tick.
+//
 // Liveness timestamps use the monotonic performance.now() clock, never the
 // wall clock: NTP re-syncs (common right after a phone unlocks and the
 // network re-establishes) can jump it backwards, which would freeze the
 // staleness checks on a link that is in fact dead.
-let lastBeat = 0; // When the server last sent anything (heartbeat or status)
-let wsOpenedAt = 0; // When the current socket was created (handshake timeout)
-let reconnectTimer = null;
-
-// The server beats every 30s (WS_PING_INTERVAL). 120s tolerates four missed
-// beats with margin for the server's 60s MPD command timeout, which can
-// delay the first push on a freshly upgraded connection.
 const HEARTBEAT_TIMEOUT_MS = 120_000;
 // A handshake that never completes means the network is half-up — common
 // right after a phone wakes from lock. Give up and back off rather than
 // waiting on the browser's own (much longer) TCP timeout.
 const CONNECT_TIMEOUT_MS = 15_000;
-const WATCHDOG_INTERVAL_MS = 10_000;
-// Resume threshold: one missed 30s beat plus margin. The watchdog's 120s is
-// deliberately slow for a link observed mid-session, but far too slow after a
-// lock: a socket that died silently during a short lock would keep the UI
-// looking alive (green dot, interpolated progress) for up to two minutes. A
-// link that truly survived the freeze shows a recent beat — heartbeats
+const GUARD_INTERVAL_MS = 10_000;
+// Resume threshold: one missed 30s beat plus margin. The guard's 120s is
+// deliberately slow for a link observed mid-session, but far too slow after
+// a lock: a socket that died silently during a short lock would keep the UI
+// looking alive (green dot, interpolated progress) for up to two minutes.
+// A link that truly survived the freeze shows a recent beat — heartbeats
 // received while hidden are dispatched on resume — so anything older gets
 // replaced; one wasted handshake beats two minutes of dead UI.
 const RESUME_STALE_MS = 45_000;
 
-function scheduleReconnect() {
-  if (reconnectTimer) return;
-  // Back off exponentially (750ms, 1.5s, 3s, ...) capped at 10s; a healthy
-  // open resets the counter.
-  const delay = Math.min(750 * 2 ** wsAttempts, 10000);
-  wsAttempts += 1;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, delay);
-}
+let socket = null; // The live socket; null while it is dead or abandoned
+let generation = 0; // Bumped on every restart; guards the loop's handlers
+let lastBeat = 0; // When the current socket last sent anything
+let wsOpenedAt = 0; // When the current socket was created (handshake cap)
 
-// Skip a pending backoff delay and dial now. The delay exists to space out
-// retries against a dead server; something else just proved the network is
-// back (resume, `online`), so waiting it out only prolongs the outage view.
-function retryNow() {
-  if (!reconnectTimer) return;
-  clearTimeout(reconnectTimer);
-  reconnectTimer = null;
-  connect();
-}
-
-// Detach a socket's handlers and close it. On a silently dead link the close
-// events may never arrive, so cleanup cannot wait for `onclose`.
-function abandon(socket) {
-  socket.onopen = null;
-  socket.onmessage = null;
-  socket.onclose = null;
-  socket.onerror = null;
+function dispatchMessage(data) {
+  let message;
   try {
-    socket.close();
+    message = JSON.parse(data);
   } catch {
-    // Already closed or closing — nothing to do.
-  }
-}
-
-// Replace the current socket immediately. Used when the link is known-dead
-// but silent (stale heartbeat): waiting for an `onclose` that may never come
-// is exactly what left the app disconnected. The generation bump makes any
-// late events from the old socket no-ops, so it cannot spawn a second
-// reconnect loop.
-function reconnectNow() {
-  wsGeneration += 1;
-  const stale = ws;
-  ws = null;
-  if (stale) abandon(stale);
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  // The previous link had been established, so this is not a retry storm:
-  // restart the backoff counter.
-  wsAttempts = 0;
-  connect();
-}
-
-function connectionStale(timeoutMs) {
-  return performance.now() - lastBeat > timeoutMs;
-}
-
-function connect() {
-  const generation = ++wsGeneration;
-  const url = config.wsUrl(location.protocol, location.host);
-  let socket;
-  try {
-    socket = new WebSocket(url);
-  } catch {
-    // A synchronous construction failure must not kill the reconnect loop —
-    // a loop that dies here is "permanently disconnected until reload" again.
-    // Fall back to backoff; (rare — the URL is well-formed by construction).
-    scheduleReconnect();
     return;
   }
-  ws = socket;
-  lastBeat = performance.now();
-  wsOpenedAt = performance.now();
+  // A fresh status frame is end-to-end proof that MPD answered the server's
+  // command connection and the answer reached us. If the outage banner is
+  // up, clear it on that evidence now — the probe's HTTP path may be the
+  // very part that is broken, and re-probing through it could never clear
+  // the banner. Runs before the re-probe trigger below, so a frame that
+  // clears the banner does not also fire a redundant probe.
+  if (message.type === "status" && message.snapshot && message.fresh !== false && bannerUp) {
+    proofCount += 1;
+    setMpd(true);
+    // Notices missed while the path was down are lost — `database-changed`
+    // included — so re-sync the list views: the same contract a successful
+    // onopen probe keeps.
+    mountedViews.forEach((view) => view.refresh?.());
+  }
+  // Positive evidence the server is reachable: if the outage banner is
+  // still up, the last probe result is stale — re-check now instead of
+  // waiting for the next ladder rung. Runs before the dispatch below, so a
+  // `disconnected` notice (which raises the banner in the same dispatch)
+  // does not immediately trigger a probe; single-flight dedupes the rest.
+  if (bannerUp) probeMpd();
+  if (message.type === "status" && message.snapshot) {
+    setSnapshot(message.snapshot);
+  } else if (message.type === "disconnected") {
+    // Server→MPD command connection lost; authoritative for MPD health.
+    setMpd(false, "MPD connection lost");
+  } else if (message.type === "reconnected") {
+    setMpd(true);
+  } else if (message.type === "database-changed") {
+    mountedViews.forEach((view) => view.refresh?.());
+  }
+}
 
-  socket.onopen = () => {
-    if (generation !== wsGeneration) return; // Abandoned; a newer socket owns state
-    wsAttempts = 0;
+function dial() {
+  // Abandon any current generation and start a fresh attempt. Safe to call
+  // at any time — stale generation checks make the old callbacks no-ops.
+  generation += 1;
+  const gen = generation;
+  let attempts = 0;
+
+  const old = socket;
+  if (old) {
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try {
+      old.close();
+    } catch {
+      // Already closed or closing — nothing to do.
+    }
+  }
+  socket = null;
+
+  let ws;
+  try {
+    ws = new WebSocket(config.wsUrl(location.protocol, location.host));
+  } catch {
+    // Synchronous construction failure must not kill the loop — same
+    // contract as every other transient failure.
+    attempts += 1;
+    setTimeout(() => {
+      if (gen === generation) dial();
+    }, Math.min(750 * 2 ** (attempts - 1), 10_000));
+    return;
+  }
+  socket = ws;
+  wsOpenedAt = performance.now();
+  lastBeat = wsOpenedAt;
+
+  // One guard for THIS socket: close it on a stale beat or an outstayed
+  // handshake. The guard self-cleans on generation change, so an abandoned
+  // socket never leaks an interval.
+  const guard = setInterval(() => {
+    if (gen !== generation) {
+      clearInterval(guard);
+      return;
+    }
+    if (ws.readyState === WebSocket.OPEN && performance.now() - lastBeat > HEARTBEAT_TIMEOUT_MS) {
+      ws.close();
+    } else if (ws.readyState === WebSocket.CONNECTING && performance.now() - wsOpenedAt > CONNECT_TIMEOUT_MS) {
+      ws.close();
+    }
+  }, GUARD_INTERVAL_MS);
+
+  ws.onopen = () => {
+    if (gen !== generation) return;
     lastBeat = performance.now();
+    attempts = 0;
     // A successful handshake is direct evidence the network just came up —
-    // TCP connected and the HTTP upgrade completed. Reset the re-probe ladder
-    // so failures right after the wake retry tight (2s) instead of inheriting
-    // a rung escalated by fast failures during the down window; a probe that
-    // fails from here escalates again from the fresh rung.
+    // TCP connected and the HTTP upgrade completed. Reset the re-probe
+    // ladder so failures right after the wake retry tight (2s) instead of
+    // inheriting a rung escalated by fast failures during the down window;
+    // a probe that fails from here escalates again from the fresh rung.
     reprobeDelayMs = REPROBE_START_MS;
     // The link is up, but MPD's state is unknown: `disconnected`/
-    // `reconnected` notices travel over this very link, so the ones delivered
-    // while it was dead are lost and no cached value survives a reconnect.
-    // Probe on every (re)open; the probe is single-flighted, so the startup
-    // pair (loadInitial + onopen) still costs one request.
-    //
-    // When the probe succeeds, also re-sync the mounted list views: notices
-    // missed while the link was dead are lost — `database-changed` included,
-    // which is what normally refreshes them — so after an outage the queue
-    // could otherwise show its pre-outage state indefinitely. On the first
-    // open this is a no-op: the views fetch themselves as they mount.
+    // `reconnected` notices travel over this very link, so the ones
+    // delivered while it was dead are lost and no cached value survives a
+    // reconnect. Probe on every (re)open; the probe is single-flighted,
+    // so the startup pair (loadInitial + onopen) still costs one request.
+    // On success, also re-sync the mounted list views: notices missed
+    // while the link was dead are lost — `database-changed` included,
+    // which is what normally refreshes them — so after an outage the
+    // views could otherwise show pre-outage state indefinitely.
     probeMpd().then((up) => {
-      if (up && generation === wsGeneration) {
+      if (up && gen === generation) {
         mountedViews.forEach((view) => view.refresh?.());
       }
     });
   };
-  socket.onmessage = (event) => {
-    if (generation !== wsGeneration) return; // Abandoned
-    // Any message proves the link is alive; `heartbeat` frames exist purely
-    // for this and carry no UI payload.
+  ws.onmessage = (event) => {
+    if (gen !== generation) return;
     lastBeat = performance.now();
-    let message;
-    try {
-      message = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    // A fresh status frame is end-to-end proof that MPD answered the server's
-    // command connection and the answer reached us. If the outage banner is
-    // up, clear it on that evidence now — the probe's HTTP path may be the
-    // very part that is broken, and re-probing through it could never clear
-    // the banner. Runs before the re-probe trigger below, so a frame that
-    // clears the banner does not also fire a redundant probe.
-    if (message.type === "status" && message.snapshot && message.fresh !== false && bannerUp) {
-      proofCount += 1;
-      setMpd(true);
-      // Notices missed while the path was down are lost — `database-changed`
-      // included — so re-sync the list views: the same contract a successful
-      // onopen probe keeps.
-      mountedViews.forEach((view) => view.refresh?.());
-    }
-    // Positive evidence the server is reachable: if the outage banner is
-    // still up, the last probe result is stale — re-check now instead of
-    // waiting for the next ladder rung. Runs before the dispatch below, so a
-    // `disconnected` notice (which raises the banner in the same dispatch)
-    // does not immediately trigger a probe; single-flight dedupes the rest.
-    if (bannerUp) probeMpd();
-    if (message.type === "status" && message.snapshot) {
-      setSnapshot(message.snapshot);
-    } else if (message.type === "disconnected") {
-      // Server→MPD command connection lost; authoritative for MPD health.
-      setMpd(false, "MPD connection lost");
-    } else if (message.type === "reconnected") {
-      setMpd(true);
-    } else if (message.type === "database-changed") {
-      mountedViews.forEach((view) => view.refresh?.());
-    }
+    dispatchMessage(event.data);
   };
-  socket.onclose = () => {
-    if (generation !== wsGeneration) return; // Abandoned
-    ws = null;
-    // The browser→server link dropped; MPD state is unknown until we reach
-    // the server again (onopen probes).
+  ws.onclose = () => {
+    if (gen !== generation) return;
+    clearInterval(guard);
+    socket = null;
+    // The link dropped. MPD state is unknown until we reach the server again
+    // (the next onopen probes); surface that now, then back off and redial.
     setMpd(false, "Lost connection to mpd-wui");
-    scheduleReconnect();
+    attempts += 1;
+    setTimeout(() => {
+      if (gen === generation) dial();
+    }, Math.min(750 * 2 ** (attempts - 1), 10_000));
   };
-  // No onerror handler: the spec always fires `close` after `error`, and
-  // onclose owns reconnection. (The old handler called close() to force that
-  // event; silently dead sockets are now handled explicitly instead.)
 }
 
-// Liveness watchdog: a socket that reports OPEN but has gone quiet is dead
-// (see the note above); replace it. Also abandon handshakes stalled on a
-// half-up network, which would otherwise hang until the browser's own TCP
-// timeout — minutes on mobile.
-setInterval(() => {
-  if (document.hidden || !ws) return; // Hidden pages get frozen anyway
-  if (ws.readyState === WebSocket.OPEN) {
-    if (connectionStale(HEARTBEAT_TIMEOUT_MS)) reconnectNow();
-  } else if (
-    ws.readyState === WebSocket.CONNECTING &&
-    performance.now() - wsOpenedAt > CONNECT_TIMEOUT_MS
-  ) {
-    abandon(ws);
-    ws = null;
-    scheduleReconnect();
-  }
-}, WATCHDOG_INTERVAL_MS);
-
-// Back to the foreground (phone unlocked, tab refocused): the link may have
-// died while the page was frozen, so check now instead of waiting out the
-// next watchdog tick. Four cases:
+// Back to the foreground (unlock, tab refocus) or connectivity returning:
+// the link may have died while the page was frozen, so act now instead of
+// waiting out the guard tick.
 //
-// - Mid-backoff when the page froze: dial now; the delay only ever spaced out
-//   retries against a server we could not reach, and something just proved we
-//   can.
-// - CONNECTING with an outstayed handshake: replace it. The watchdog that
-//   caps stalled handshakes is blind while hidden, so a dial started before
-//   the lock can hang for the whole lock (see the handler below).
-// - OPEN with a stale beat (see RESUME_STALE_MS): replace the socket. The
-//   watchdog's 120s threshold would leave a socket that died during a short
-//   lock looking alive for up to two minutes.
-// - OPEN with a recent beat: the link probably survived, but it may have died
-//   moments before the freeze — fire the probe as a canary. Its failure path
-//   is two-pronged: a network-level error reclaims the socket through the
-//   hook below, and any other failure raises the banner (which retries).
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
+// - A fresh OPEN socket (beat within RESUME_STALE_MS) survived the freeze:
+//   probe as a canary. Its failure path reclaims the socket through the
+//   network-error hook below, and any other failure raises the banner (which
+//   retries on the ladder).
+// - Anything else (dead, CONNECTING outstayed, stale): redial now. The
+//   backoff delay exists to space retries against a dead server; a wake
+//   just proved we can reach it.
+function wakeUp() {
   syncWakeLock(state.snapshot?.status?.state === "play");
-  if (!ws) {
-    retryNow();
-    return;
-  }
-  if (ws.readyState !== WebSocket.OPEN) {
-    // CONNECTING. A handshake can stall while the page is hidden — the
-    // watchdog that caps it returns early when hidden — so a dial started
-    // moments before the lock can hang for the whole lock. If this one has
-    // already outstayed its cap, replace it now instead of waiting for the
-    // next watchdog tick and whatever backoff delay follows it; a young
-    // handshake may still complete, and the (now visible) watchdog caps it.
-    if (performance.now() - wsOpenedAt > CONNECT_TIMEOUT_MS) reconnectNow();
-    return;
-  }
-  if (connectionStale(RESUME_STALE_MS)) reconnectNow();
-  else probeMpd();
-});
-
-// Connectivity just came back. A socket that stayed "open" across an outage
-// is almost certainly dead, so replace it; if we were mid-backoff, retry now
-// instead of sleeping out the delay.
-window.addEventListener("online", () => {
-  if (!ws) {
-    retryNow();
-    return;
-  }
-  if (ws.readyState === WebSocket.OPEN && !connectionStale(RESUME_STALE_MS)) {
-    // A fresh link survived the outage; probe as a canary instead of
-    // tearing it down.
+  if (socket && socket.readyState === WebSocket.OPEN && performance.now() - lastBeat <= RESUME_STALE_MS) {
     probeMpd();
     return;
   }
-  reconnectNow();
+  dial();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  wakeUp();
 });
+
+window.addEventListener("online", wakeUp);
 
 // The API layer reports network-level failures (fetch rejected before any
 // HTTP response): the path to the server is broken, and the WebSocket rides
@@ -694,21 +630,10 @@ window.addEventListener("online", () => {
 // Reclaim it immediately instead of waiting for its heartbeats to age out;
 // this turns "tap a control after unlock, get an error toast, UI stays dead"
 // into an instant reconnect. HTTP error statuses and timeouts deliberately do
-// not fire this (a wedged MPD must not churn a healthy WebSocket), and when
-// the socket is already down the backoff loop owns recovery.
+// not fire this (a wedged MPD must not churn a healthy WebSocket).
 setNetworkErrorHook(() => {
-  if (ws?.readyState === WebSocket.OPEN) reconnectNow();
+  if (socket?.readyState === WebSocket.OPEN) dial();
 });
-
-// A command POST that timed out or never got a response says the path to the
-// server is suspect — exactly what the reachability probe measures, and what
-// the outage banner and its retry ladder exist for. Without this, a tap in
-// the half-open window right after a wake ends with a toast and a UI that may
-// be stale (the views are kept alive, so they can look fully functional);
-// with it, the tap itself triggers the re-verification that raises or clears
-// the banner. Single-flighted: a probe already in flight from the resume path
-// is reused rather than duplicated.
-setStallHook(() => probeMpd());
 
 function loadInitial() {
   probeMpd();
@@ -905,7 +830,7 @@ window.addEventListener("hashchange", onHistoryChange);
   applyRoute(route);
 }
 loadInitial();
-connect();
+dial();
 
 setInterval(() => {
   if (document.hidden || !state.snapshot) return;
